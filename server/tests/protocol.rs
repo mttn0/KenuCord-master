@@ -515,6 +515,8 @@ fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
     assert_eq!(own["avatar"], avatar);
 
     // Avatar SQLite'ta kalıcı: yeni bağlanan istemci avatar_list ile alır.
+    drop(veli);
+    std::thread::sleep(std::time::Duration::from_millis(100));
     let mut yeni = Client::login(server.port, "veli");
     let list = yeni.next_of_type("avatar_list");
     assert_eq!(list["avatars"]["ali"], avatar);

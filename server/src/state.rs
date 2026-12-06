@@ -11,8 +11,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tokio::sync::Mutex;
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::rand_core::OsRng;
+use argon2::Argon2;
 
 use crate::store::HISTORY_LIMIT;
 
@@ -33,7 +37,7 @@ pub struct User {
     pub room: String,
     pub notifications: Vec<Value>,
     pub unread: HashMap<String, u32>,
-    tx: UnboundedSender<String>,
+    tx: Sender<String>,
 }
 
 pub struct Room {
@@ -84,7 +88,7 @@ impl App {
 
     // ---- bağlantı yaşam döngüsü -------------------------------------------------
 
-    pub fn register(&mut self, username: String, tx: UnboundedSender<String>) -> ConnId {
+    pub fn register(&mut self, username: String, tx: Sender<String>) -> ConnId {
         let id = self.next_id;
         self.next_id += 1;
         self.users.insert(
@@ -101,6 +105,11 @@ impl App {
             lobby.users.insert(id);
         }
         id
+    }
+
+    /// Kullanıcı adı şu an aktif bir bağlantıda kullanılıyor mu?
+    pub fn is_username_active(&self, username: &str) -> bool {
+        self.users.values().any(|user| user.username == username)
     }
 
     /// Bağlantıyı düşürür ve (kullanıcı adı, son oda) döndürür.
@@ -137,7 +146,7 @@ impl App {
 
     pub fn send_to(&self, conn: ConnId, data: &Value) {
         if let Some(user) = self.users.get(&conn) {
-            let _ = user.tx.send(self.encode(data));
+            let _ = user.tx.try_send(self.encode(data));
         }
     }
 
@@ -149,7 +158,7 @@ impl App {
                 continue;
             }
             if let Some(user) = self.users.get(conn) {
-                let _ = user.tx.send(payload.clone());
+                let _ = user.tx.try_send(payload.clone());
             }
         }
     }
@@ -160,7 +169,7 @@ impl App {
             if Some(*conn) == exclude {
                 continue;
             }
-            let _ = user.tx.send(payload.clone());
+            let _ = user.tx.try_send(payload.clone());
         }
     }
 
@@ -298,10 +307,11 @@ impl App {
         self.order.push(name.to_string());
     }
 
-    /// Şifresiz odalar her zaman geçer.
+    /// Şifresiz odalar her zaman geçer. Şifreli odalarda saklanan hash
+    /// (argon2) doğrulanır; eski düz metin kayıtlar için geriye dönük karşılaştırma.
     pub fn password_ok(&self, name: &str, given: &str) -> bool {
         match self.rooms.get(name).and_then(|room| room.password.as_deref()) {
-            Some(expected) => expected == given,
+            Some(expected) => verify_room_password(expected, given),
             None => true,
         }
     }
@@ -449,12 +459,33 @@ impl App {
         if user.notifications.len() > 50 {
             user.notifications.remove(0);
         }
-        let _ = user.tx.send(payload);
+        let _ = user.tx.try_send(payload);
     }
 }
 
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Oda şifresini argon2 ile hash'ler. Boş şifre `None` ile temsil edilir
+/// (çağıran taraf boş string'i `None`a çevirmelidir).
+pub fn hash_room_password(password: &str) -> Option<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .ok()
+        .map(|hash| hash.to_string())
+}
+
+/// Saklanan (hash veya eski düz metin) şifreyi verilen şifreyle doğrular.
+pub fn verify_room_password(expected: &str, given: &str) -> bool {
+    if let Ok(parsed) = PasswordHash::new(expected) {
+        Argon2::default()
+            .verify_password(given.as_bytes(), &parsed)
+            .is_ok()
+    } else {
+        expected == given
     }
 }

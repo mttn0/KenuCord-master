@@ -7,15 +7,61 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 use crate::auth::Accounts;
 use crate::json_stream::{JsonStream, StreamError, MAX_LINE_BYTES};
-use crate::state::{now_ts, App, ConnId, State};
+use crate::state::{hash_room_password, now_ts, App, ConnId, State};
+
+/// Okuma zaman aşımı (saniye). `KENUCORD_READ_TIMEOUT_SECS` ile ayarlanır.
+fn read_timeout_secs() -> u64 {
+    std::env::var("KENUCORD_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30)
+}
+
+/// Giriş denemesi sınırı.
+const MAX_LOGIN_ATTEMPTS: u32 = 5;
+const LOGIN_COOLDOWN_SECS: u64 = 300;
+
+static LOGIN_GUARD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>>> =
+    std::sync::OnceLock::new();
+
+fn login_guard() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>> {
+    LOGIN_GUARD.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn login_allowed(username: &str) -> bool {
+    let key = username.to_ascii_lowercase();
+    let guard = login_guard().lock().unwrap();
+    if let Some((count, since)) = guard.get(&key) {
+        if *count >= MAX_LOGIN_ATTEMPTS && since.elapsed() < Duration::from_secs(LOGIN_COOLDOWN_SECS) {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_login_failure(username: &str) {
+    let key = username.to_ascii_lowercase();
+    let mut guard = login_guard().lock().unwrap();
+    let entry = guard.entry(key).or_insert((0, Instant::now()));
+    entry.0 += 1;
+    entry.1 = Instant::now();
+}
+
+fn record_login_success(username: &str) {
+    let key = username.to_ascii_lowercase();
+    let mut guard = login_guard().lock().unwrap();
+    guard.remove(&key);
+}
 use crate::store::Store;
 
 /// Sunucu davranış ayarları (ortam değişkenlerinden okunur).
@@ -42,16 +88,18 @@ impl ServerConfig {
     }
 }
 
-pub async fn handle(
-    socket: TcpStream,
+pub async fn handle<S>(
+    socket: S,
     peer: SocketAddr,
     state: State,
     accounts: Arc<Accounts>,
     store: Arc<Store>,
     config: ServerConfig,
-) {
-    let (mut reader, mut writer) = socket.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(socket);
+    let (tx, mut rx) = mpsc::channel::<String>(256);
 
     let writer_task = tokio::spawn(async move {
         while let Some(payload) = rx.recv().await {
@@ -62,6 +110,18 @@ pub async fn handle(
         let _ = writer.shutdown().await;
     });
 
+    // Ping görevi: yarı açık bağlantıları tespit etmek için periyodik ping.
+    let ping_tx = tx.clone();
+    let ping_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let ping = json!({"type": "ping"}).to_string() + "\n";
+            if ping_tx.send(ping).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut stream = JsonStream::new();
     let mut chunk = [0u8; 4096];
 
@@ -70,6 +130,7 @@ pub async fn handle(
         let values = match stream.take_values() {
             Ok(values) => values,
             Err(_) => {
+                ping_task.abort();
                 drop(tx);
                 let _ = writer_task.await;
                 return;
@@ -101,29 +162,60 @@ pub async fn handle(
                         Err(err) => json!({"type": "register_error", "msg": err.to_string()}),
                     }
                 };
-                let _ = tx.send(line(payload));
+                let _ = tx.try_send(line(payload));
                 continue;
             }
 
-            if !accounts.verify(&username, &password).await {
-                eprintln!("[!] Başarısız giriş denemesi: {username} ({peer})");
-                let _ = tx.send(line(
-                    json!({"type": "auth_error", "msg": "Kullanıcı adı veya şifre hatalı!"}),
+            if !login_allowed(&username) {
+                eprintln!("[!] Giriş denemesi sınırı aşıldı: {username} ({peer})");
+                let _ = tx.try_send(line(
+                    json!({"type": "auth_error", "msg": "Çok fazla başarısız giriş denemesi. Lütfen daha sonra tekrar deneyin."}),
                 ));
+                ping_task.abort();
                 drop(tx);
                 let _ = writer_task.await;
                 return;
             }
 
+            if !accounts.verify(&username, &password).await {
+                record_login_failure(&username);
+                eprintln!("[!] Başarısız giriş denemesi: {username} ({peer})");
+                let _ = tx.try_send(line(
+                    json!({"type": "auth_error", "msg": "Kullanıcı adı veya şifre hatalı!"}),
+                ));
+                ping_task.abort();
+                drop(tx);
+                let _ = writer_task.await;
+                return;
+            }
+
+            // Aktif kullanıcı adı benzersizliği: aynı isimle ikinci oturum reddedilir.
+            {
+                let app = state.lock().await;
+                if app.is_username_active(&username) {
+                    drop(app);
+                    let _ = tx.try_send(line(
+                        json!({"type": "auth_error", "msg": "Bu kullanıcı zaten bağlı."}),
+                    ));
+                    ping_task.abort();
+                    drop(tx);
+                    let _ = writer_task.await;
+                    return;
+                }
+            }
+
+            record_login_success(&username);
+
             // Giriş başarısı metin eşleşmesiyle değil, açık bir onayla bildirilir.
-            let _ = tx.send(line(json!({"type": "auth_ok", "username": username})));
+            let _ = tx.try_send(line(json!({"type": "auth_ok", "username": username})));
             break 'handshake username;
         }
 
-        match reader.read(&mut chunk).await {
-            Ok(n) if n > 0 => stream.push(&chunk[..n]),
+        match timeout(Duration::from_secs(read_timeout_secs()), reader.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => stream.push(&chunk[..n]),
             _ => {
                 drop(tx);
+                ping_task.abort();
                 let _ = writer_task.await;
                 return;
             }
@@ -170,10 +262,24 @@ pub async fn handle(
     }
 
     // ---- mesaj döngüsü ---------------------------------------------------------
+    let mut rate_window = Instant::now();
+    let mut rate_count: u32 = 0;
+    const RATE_LIMIT: u32 = 30;
     'session: loop {
         match stream.take_values() {
             Ok(values) => {
                 for value in values {
+                    rate_count += 1;
+                    if rate_window.elapsed() >= Duration::from_secs(1) {
+                        rate_window = Instant::now();
+                        rate_count = 1;
+                    } else if rate_count > RATE_LIMIT {
+                        let _ = tx.try_send(line(json!({
+                            "type": "error",
+                            "msg": "Çok hızlı mesaj gönderiyorsunuz."
+                        })));
+                        break 'session;
+                    }
                     handle_value(&state, &accounts, &store, conn, &username, value).await;
                     flush_notifications(&state, &store).await;
                 }
@@ -186,16 +292,18 @@ pub async fn handle(
                     StreamError::Malformed => "Geçersiz mesaj formatı.".to_string(),
                 };
                 eprintln!("[!] {username}: {msg}");
-                let _ = tx.send(line(json!({"type": "error", "msg": msg})));
+                let _ = tx.try_send(line(json!({"type": "error", "msg": msg})));
                 break 'session;
             }
         }
 
-        match reader.read(&mut chunk).await {
-            Ok(n) if n > 0 => stream.push(&chunk[..n]),
+        match timeout(Duration::from_secs(read_timeout_secs()), reader.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => stream.push(&chunk[..n]),
             _ => break 'session,
         }
     }
+
+    ping_task.abort();
 
     // ---- temizlik --------------------------------------------------------------
     let leaving = {
@@ -422,6 +530,11 @@ async fn handle_value(
                 .get("password")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            // Oda şifresi düz metin olarak tutulmaz; argon2 hash'i saklanır.
+            let password_hash = password
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .map(|p| hash_room_password(p).unwrap_or_else(|| p.clone()));
 
             let mut created = false;
             {
@@ -429,7 +542,7 @@ async fn handle_value(
                 if app.has_room(&name) {
                     app.send_to(conn, &json!({"type": "error", "msg": "Oda zaten var."}));
                 } else {
-                    app.add_room(&name, &kind, password.clone());
+                    app.add_room(&name, &kind, password_hash.clone());
                     created = true;
                     app.send_to(conn, &json!({"type": "room_created", "room": name.clone()}));
 
@@ -449,7 +562,7 @@ async fn handle_value(
             }
 
             if created {
-                store.add_room(&name, &kind, password).await;
+                store.add_room(&name, &kind, password_hash).await;
             }
         }
 
@@ -536,6 +649,13 @@ async fn handle_value(
             let mut app = state.lock().await;
             publish_profile_update(&mut app, conn, username, None);
         }
+
+        // Ping/pong: bağlantı canlılık denetimi.
+        "ping" => {
+            let app = state.lock().await;
+            app.send_to(conn, &json!({"type": "pong"}));
+        }
+        "pong" => {}
 
         // Eski sunucu bilinmeyen tipte bağlantıyı düşürüyordu; burada yok sayılır.
         _ => {}

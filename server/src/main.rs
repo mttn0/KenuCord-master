@@ -10,11 +10,17 @@
 //!   KENUCORD_DB              SQLite dosyası (varsayılan `kenucord.db`)
 //!   KENUCORD_ALLOW_REGISTER  `1` -> protokoldeki `register` mesajı açılır (varsayılan kapalı)
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufReader, Write};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+
+use tokio_rustls::TlsAcceptor;
+
+use rustls::ServerConfig as RustlsServerConfig;
+use rustls_pemfile::{certs, private_key};
 
 use kenucord_server::auth::Accounts;
 use kenucord_server::session::{self, ServerConfig};
@@ -92,6 +98,9 @@ async fn main() {
     let accounts = Arc::new(accounts);
     let config = ServerConfig::from_env();
 
+    // TLS isteğe bağlı: KENUCORD_TLS_CERT ve KENUCORD_TLS_KEY ayarlıysa etkin.
+    let tls_acceptor = tls_acceptor_from_env();
+
     let listener = match TcpListener::bind((addr.as_str(), port)).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -105,7 +114,8 @@ async fn main() {
     } else {
         "kapalı (hesap açmak için: add-user)"
     };
-    println!("[+] Server başlatıldı {addr}:{port} (hesaplar: {db_path}, kayıt: {register_state})");
+    let tls_state = if tls_acceptor.is_some() { "TLS" } else { "düz" };
+    println!("[+] Server başlatıldı {addr}:{port} (hesaplar: {db_path}, kayıt: {register_state}, {tls_state})");
 
     loop {
         match listener.accept().await {
@@ -114,9 +124,20 @@ async fn main() {
                 let state = state.clone();
                 let accounts = accounts.clone();
                 let store = store.clone();
-                tokio::spawn(async move {
-                    session::handle(socket, peer, state, accounts, store, config).await;
-                });
+                if let Some(acceptor) = tls_acceptor.clone() {
+                    tokio::spawn(async move {
+                        match acceptor.accept(socket).await {
+                            Ok(tls) => {
+                                session::handle(tls, peer, state, accounts, store, config).await;
+                            }
+                            Err(err) => eprintln!("[!] TLS handshake hatası ({peer}): {err}"),
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        session::handle(socket, peer, state, accounts, store, config).await;
+                    });
+                }
             }
             Err(err) => eprintln!("[!] accept hatası: {err}"),
         }
@@ -145,4 +166,23 @@ fn add_user(accounts: &Accounts, username: Option<&String>) {
             std::process::exit(1);
         }
     }
+}
+
+fn tls_acceptor_from_env() -> Option<TlsAcceptor> {
+    let cert_path = std::env::var("KENUCORD_TLS_CERT").ok()?;
+    let key_path = std::env::var("KENUCORD_TLS_KEY").ok()?;
+
+    let cert_file = File::open(&cert_path).ok()?;
+    let key_file = File::open(&key_path).ok()?;
+
+    let cert_chain: Vec<_> = certs(&mut BufReader::new(cert_file))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let key = private_key(&mut BufReader::new(key_file)).ok()??;
+
+    let config = RustlsServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)
+        .ok()?;
+    Some(TlsAcceptor::from(Arc::new(config)))
 }
