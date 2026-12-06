@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use kenucord_server::auth::Accounts;
-use kenucord_server::json_stream::MAX_VALUE_BYTES;
+use kenucord_server::json_stream::MAX_LINE_BYTES;
 
 const PASSWORD: &str = "pw123456";
 
@@ -102,7 +102,7 @@ impl Client {
         Self { socket, buf: Vec::new() }
     }
 
-    /// Eski istemci gibi giriş: tek nesne, ayırıcı yok.
+    /// Protokol v2 girişi: tek satır, `\n` ile biter.
     fn login(port: u16, username: &str) -> Self {
         let mut client = Self::connect(port);
         client.send(&format!(
@@ -111,7 +111,13 @@ impl Client {
         client
     }
 
+    /// Tek bir mesajı satır sonuyla gönderir.
     fn send(&mut self, raw: &str) {
+        self.send_raw(&format!("{raw}\n"));
+    }
+
+    /// Ham baytlar: çerçeveleme testleri için (satır sonu eklenmez).
+    fn send_raw(&mut self, raw: &str) {
         self.socket.write_all(raw.as_bytes()).expect("yazma hatası");
     }
 
@@ -166,53 +172,35 @@ impl Client {
     }
 }
 
+/// İstemci tarafıyla aynı kural: satır başına bir mesaj. Bu, sunucunun
+/// mesajları `\n` olmadan birleştirmesi gibi hataları testte görünür kılar.
 fn take_one(buf: &mut Vec<u8>) -> Option<Value> {
-    let mut start = 0;
-    while start < buf.len() && buf[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    if start >= buf.len() {
-        return None;
-    }
-
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for idx in start..buf.len() {
-        let byte = buf[idx];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
+    loop {
+        let pos = buf.iter().position(|byte| *byte == b'\n')?;
+        let mut line: Vec<u8> = buf.drain(..=pos).collect();
+        line.pop();
+        let line = line
+            .iter()
+            .copied()
+            .skip_while(u8::is_ascii_whitespace)
+            .collect::<Vec<u8>>();
+        if line.is_empty() {
             continue;
         }
-        match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    let value: Value =
-                        serde_json::from_slice(&buf[start..=idx]).expect("geçersiz JSON");
-                    buf.drain(..=idx);
-                    return Some(value);
-                }
-            }
-            _ => {}
-        }
+        let value: Value = serde_json::from_slice(&line).expect("geçersiz JSON");
+        return Some(value);
     }
-    None
 }
 
 #[test]
-fn giris_dizisi_eski_protokole_uyar() {
+fn giris_dizisi_protokol_v2() {
     let server = start_with_users(&["ali"]);
     let mut client = Client::login(server.port, "ali");
+
+    // Giriş, metin eşleşmesi yerine açık onayla bildirilir.
+    let auth = client.next();
+    assert_eq!(auth["type"], "auth_ok");
+    assert_eq!(auth["username"], "ali");
 
     let welcome = client.next();
     assert_eq!(welcome["type"], "message");
@@ -220,7 +208,12 @@ fn giris_dizisi_eski_protokole_uyar() {
     assert_eq!(welcome["room"], "lobby");
     assert_eq!(welcome["sender"], "system");
     assert_eq!(welcome["is_system_message"], true);
-    assert!(welcome["timestamp"].is_f64(), "timestamp saniye (float) olmalı");
+    assert!(welcome["timestamp"].is_f64(), "timestamp sayı olmalı");
+    assert!(
+        welcome["timestamp"].as_f64().unwrap() > 1_600_000_000_000.0,
+        "timestamp milisaniye olmalı"
+    );
+    assert!(welcome["id"].is_u64(), "çıkan her mesajda tekil id olmalı");
 
     let users = client.next();
     assert_eq!(users["type"], "room_users");
@@ -251,6 +244,7 @@ fn yanlis_sifre_reddedilir_ve_baglanti_kapanir() {
 
     // doğru şifre hâlâ çalışıyor
     let mut client = Client::login(server.port, "ali");
+    assert_eq!(client.next()["type"], "auth_ok");
     assert_eq!(client.next()["msg"], "ali sohbete katıldı.");
 }
 
@@ -301,19 +295,20 @@ fn kayit_acildiginda_hesap_olusturur_ve_tekrarini_reddeder() {
     client.send(&format!(
         r#"{{"username":"yeni","password":"{PASSWORD}"}}"#
     ));
+    assert_eq!(client.next()["type"], "auth_ok");
     assert_eq!(client.next()["msg"], "yeni sohbete katıldı.");
 }
 
 #[test]
-fn bitisik_ve_suslu_parantezli_mesajlar_bozulmaz() {
+fn satir_ayirici_ve_suslu_parantezli_mesajlar_bozulmaz() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..5 {
+    for _ in 0..6 {
         ali.next();
     }
 
-    // Tek TCP yazımında bitişik iki nesne (eski istemci böyle gönderiyor).
-    ali.send(r#"{"type":"message","msg":"bir"}{"type":"message","msg":"iki"}"#);
+    // Tek TCP yazımında iki satır: ikisi de ayrı mesaj olur.
+    ali.send_raw("{\"type\":\"message\",\"msg\":\"bir\"}\n{\"type\":\"message\",\"msg\":\"iki\"}\n");
     let first = ali.next();
     let second = ali.next();
     assert_eq!(first["msg"], "ali: bir");
@@ -327,11 +322,29 @@ fn bitisik_ve_suslu_parantezli_mesajlar_bozulmaz() {
     assert_eq!(braced["msg"], "ali: a}{b");
     assert_eq!(braced["message_content"], "a}{b");
 
-    // Satır sonu da tolere edilir (R2'de asıl ayırıcı olacak).
-    ali.send("{\"type\":\"get_rooms\"}\n");
-    let rooms = ali.next();
-    assert_eq!(rooms["type"], "room_list");
+    // Satır sonundaki boşluk/CR tolere edilir.
+    ali.send_raw("{\"type\":\"get_rooms\"}\r\n");
+    let rooms = ali.next_of_type("room_list");
     assert_eq!(rooms["rooms"], json!(["lobby"]));
+}
+
+#[test]
+fn ayiricisiz_mesaj_reddedilir_ve_baglanti_kapanir() {
+    let server = start_with_users(&["ali"]);
+    let mut ali = Client::login(server.port, "ali");
+    for _ in 0..6 {
+        ali.next();
+    }
+
+    // Eski biçim (bitişik nesneler) artık geçersiz: satır yok.
+    ali.send_raw("{\"type\":\"message\",\"msg\":\"a\"}{\"type\":\"message\",\"msg\":\"b\"}\n");
+
+    let error = ali.next_of_type("error");
+    assert!(
+        error["msg"].as_str().unwrap_or("").contains("Geçersiz"),
+        "hata mesajı beklenirdi: {error}"
+    );
+    assert!(ali.next_opt().is_none(), "bağlantı kapanmalı");
 }
 
 #[test]
@@ -339,11 +352,12 @@ fn odalar_sifreler_bildirimler_ve_typing() {
     let server = start_with_users(&["ali", "veli"]);
 
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..5 {
+    for _ in 0..6 {
         ali.next();
     }
 
     let mut veli = Client::login(server.port, "veli");
+    assert_eq!(veli.next()["type"], "auth_ok");
     let veli_welcome = veli.next();
     assert_eq!(veli_welcome["msg"], "veli sohbete katıldı.");
 
@@ -427,13 +441,13 @@ fn odalar_sifreler_bildirimler_ve_typing() {
 fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
     let server = start_with_users(&["ali", "yeni"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..5 {
+    for _ in 0..6 {
         ali.next();
     }
 
     let payload = format!(
         r#"{{"type":"message","msg":"{}"}}"#,
-        "x".repeat(MAX_VALUE_BYTES + 1024)
+        "x".repeat(MAX_LINE_BYTES + 1024)
     );
     ali.send(&payload);
 
@@ -447,6 +461,7 @@ fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
 
     // sunucu ayakta kalmalı: yeni istemci bağlanabiliyor
     let mut yeni = Client::login(server.port, "yeni");
+    assert_eq!(yeni.next()["type"], "auth_ok");
     assert_eq!(yeni.next()["msg"], "yeni sohbete katıldı.");
 }
 
@@ -454,12 +469,12 @@ fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
 fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
     let server = start_with_users(&["ali", "veli"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..5 {
+    for _ in 0..6 {
         ali.next();
     }
 
     let mut veli = Client::login(server.port, "veli");
-    for _ in 0..5 {
+    for _ in 0..6 {
         veli.next();
     }
 
@@ -484,7 +499,7 @@ fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
 fn gecersiz_avatar_reddedilir() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..5 {
+    for _ in 0..6 {
         ali.next();
     }
 

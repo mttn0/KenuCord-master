@@ -38,6 +38,8 @@ export function ChatProvider({ children }) {
   const [typingUsers, setTypingUsers] = useState({});
   const [isTyping, setIsTyping] = useState(false);
   const typingTimeoutRef = useRef(null);
+  // Sunucunun verdiği mesaj id'leri: aynı mesaj iki kez eklenmez.
+  const seenMessageIds = useRef(new Set());
 
   const toast = useToast();
 
@@ -757,6 +759,19 @@ export function ChatProvider({ children }) {
 
     // Mesaj tipini kontrol et
     const messageType = message.type || "unknown";
+
+    // Yinelenen teslimat (yeniden bağlanma, çift dinleyici) sessizce atlanır.
+    if (message.id !== undefined && message.id !== null) {
+      if (seenMessageIds.current.has(message.id)) {
+        console.warn("Yinelenen mesaj atlandı:", message.id);
+        return;
+      }
+      seenMessageIds.current.add(message.id);
+      if (seenMessageIds.current.size > 5000) {
+        seenMessageIds.current.clear();
+      }
+    }
+
     // Avatar gövdesi base64 olabilir; konsola tamamını yazma.
     console.log(`Gelen mesaj (${messageType}):`, message.avatar ? "[avatar]" : message);
 
@@ -869,7 +884,8 @@ export function ChatProvider({ children }) {
             content: shortMessage,
             sender: senderUsername,
             room: message.room,
-            timestamp: Math.floor(Date.now() / 1000),
+            // Sunucuyla aynı birim: milisaniye (Date.now()).
+            timestamp: Date.now(),
           });
 
           // Okunmamış mesaj sayacını artır
@@ -957,6 +973,9 @@ export function ChatProvider({ children }) {
           );
         }
       },
+
+      // Giriş onayı: main.js zaten bununla bağlantıyı çözer; burada ek iş yok.
+      auth_ok: () => {},
 
       // Profil fotoğrafları: sunucudan gelen data URL'ler
       avatar_list: () => {
@@ -1246,6 +1265,7 @@ export function ChatProvider({ children }) {
     setTotalUnreadCount(0);
     setHasMentions(false);
     setAvatars({});
+    seenMessageIds.current.clear();
 
     window.chatAPI.removeAllListeners();
   };

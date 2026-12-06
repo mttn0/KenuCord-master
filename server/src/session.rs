@@ -1,8 +1,9 @@
 //! Bağlantı başına oturum: kimlik doğrulama, mesaj döngüsü, temizlik.
 //!
-//! El sıkışma eski protokolle aynıdır: istemci ilk mesaj olarak
-//! `{"username":..., "password":...}` gönderir. Ek olarak `{"type":"register",...}`
-//! kabul edilir (mevcut istemci bunu göndermez, ileride kayıt ekranı için hazır).
+//! Protokol v2: her mesaj tek satır (`\n` ile biter). İstemci ilk satırda
+//! `{"username":..., "password":...}` gönderir; başarılı doğrulamada sunucu
+//! `auth_ok` döner. Ek olarak `{"type":"register",...}` kabul edilir
+//! (mevcut istemci bunu göndermez, ileride kayıt ekranı için hazır).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::auth::Accounts;
-use crate::json_stream::{JsonStream, StreamError, MAX_VALUE_BYTES};
+use crate::json_stream::{JsonStream, StreamError, MAX_LINE_BYTES};
 use crate::state::{now_ts, App, ConnId, State};
 
 /// Sunucu davranış ayarları (ortam değişkenlerinden okunur).
@@ -98,21 +99,22 @@ pub async fn handle(
                         Err(err) => json!({"type": "register_error", "msg": err.to_string()}),
                     }
                 };
-                let _ = tx.send(payload.to_string());
+                let _ = tx.send(line(payload));
                 continue;
             }
 
             if !accounts.verify(&username, &password).await {
                 eprintln!("[!] Başarısız giriş denemesi: {username} ({peer})");
-                let _ = tx.send(
-                    json!({"type": "auth_error", "msg": "Kullanıcı adı veya şifre hatalı!"})
-                        .to_string(),
-                );
+                let _ = tx.send(line(
+                    json!({"type": "auth_error", "msg": "Kullanıcı adı veya şifre hatalı!"}),
+                ));
                 drop(tx);
                 let _ = writer_task.await;
                 return;
             }
 
+            // Giriş başarısı metin eşleşmesiyle değil, açık bir onayla bildirilir.
+            let _ = tx.send(line(json!({"type": "auth_ok", "username": username})));
             break 'handshake username;
         }
 
@@ -163,12 +165,12 @@ pub async fn handle(
             Err(err) => {
                 let msg = match err {
                     StreamError::TooLarge => {
-                        format!("Mesaj çok büyük (üst sınır {MAX_VALUE_BYTES} bayt).")
+                        format!("Mesaj çok büyük (üst sınır {MAX_LINE_BYTES} bayt).")
                     }
                     StreamError::Malformed => "Geçersiz mesaj formatı.".to_string(),
                 };
                 eprintln!("[!] {username}: {msg}");
-                let _ = tx.send(json!({"type": "error", "msg": msg}).to_string());
+                let _ = tx.send(line(json!({"type": "error", "msg": msg})));
                 break 'session;
             }
         }
@@ -200,6 +202,13 @@ pub async fn handle(
 
     drop(tx);
     let _ = writer_task.await;
+}
+
+/// Protokol v2: her mesaj tek satır, sonunda `\n`.
+fn line(value: Value) -> String {
+    let mut text = value.to_string();
+    text.push('\n');
+    text
 }
 
 /// Avatar verisi data URL olarak saklanır; tek mesaj 64 KiB sınırının altında kalmalı.

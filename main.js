@@ -152,7 +152,8 @@ function connectToServer(host, port, username, password) {
         // Kimlik doğrulama verilerini gönder
         try {
           const data = JSON.stringify({ username, password });
-          socketClient.write(data);
+          // Protokol v2: her mesaj tek satır, `\n` ile biter.
+          socketClient.write(data + '\n');
           console.log('Authentication data sent:', { username, password: '****' });
         } catch (error) {
           console.error('Kimlik doğrulama verisi gönderilirken hata:', error);
@@ -192,8 +193,8 @@ function connectToServer(host, port, username, password) {
             return reject(new Error(parsedMessage.msg));
           }
           
-          // Başarılı kimlik doğrulama kontrolü
-          if (parsedMessage.type === 'message' && parsedMessage.msg.includes('katıldı')) {
+          // Başarılı kimlik doğrulama: metin eşleşmesi değil, açık onay.
+          if (parsedMessage.type === 'auth_ok') {
             resolve(true);
           }
           
@@ -210,31 +211,16 @@ function connectToServer(host, port, username, password) {
       };
       
       socketClient.on('data', (data) => {
-        buffer += data.toString(); // Gelen veriyi buffer'a ekle
-        
-        // JSON nesnelerini ayır ve işle
-        let boundaryIndex;
-        while ((boundaryIndex = buffer.indexOf('}{')) !== -1) {
-          const chunk = buffer.slice(0, boundaryIndex + 1); // İlk JSON nesnesini al
-          buffer = buffer.slice(boundaryIndex + 1); // Geri kalan veriyi buffer'da bırak
-          
-          processJSONMessage(chunk);
-        }
-        
-        // Son JSON nesnesini işlemeyi dene
-        try {
-          if (buffer.trim()) {
-            // JSON olarak ayrıştırılabilir mi kontrol et
-            JSON.parse(buffer);
-            
-            // Ayrıştırılabilirse işle ve buffer'ı temizle
-            if (processJSONMessage(buffer)) {
-              buffer = '';
-            }
+        buffer += data.toString();
+
+        // Protokol v2: satır başına bir JSON mesajı.
+        let newlineIndex;
+        while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newlineIndex).trim();
+          buffer = buffer.slice(newlineIndex + 1);
+          if (line) {
+            processJSONMessage(line);
           }
-        } catch (err) {
-          // Eksik JSON verisi olabilir, bir sonraki veri parçasını bekle
-          // console.log('Incomplete JSON data, waiting for more...', buffer);
         }
       });
 
@@ -292,7 +278,7 @@ ipcMain.handle('send-message', safeIPCHandler(async (_, message) => {
     throw new Error('Geçersiz mesaj formatı');
   }
   
-  socketClient.write(message);
+  socketClient.write(message + '\n');
   return { success: true };
 }));
 

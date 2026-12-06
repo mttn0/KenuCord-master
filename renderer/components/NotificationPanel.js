@@ -67,7 +67,7 @@ export default function NotificationPanel() {
   const formatTime = (timestamp) => {
     if (!timestamp) return '';
     try {
-      return formatDistanceToNow(new Date(timestamp * 1000), { 
+      return formatDistanceToNow(new Date(timestamp), { 
         addSuffix: true,
         locale: tr 
       });

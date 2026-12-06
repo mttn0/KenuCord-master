@@ -5,6 +5,7 @@
 //! `server.py`'de kilit olmadığı için `Set changed size during iteration`
 //! alınabiliyordu.)
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,11 +17,12 @@ use tokio::sync::Mutex;
 pub type ConnId = u64;
 pub type State = Arc<Mutex<App>>;
 
-/// Python'daki `time.time()` ile aynı biçim: saniye, kesirli.
+/// JavaScript `Date.now()` ile aynı biçim: milisaniye. İstemci doğrudan
+/// `new Date(timestamp)` ile kullanır; saniye karışıklığı kalmaz.
 pub fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
+        .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
 }
 
@@ -48,6 +50,9 @@ pub struct App {
     /// SQLite'tan bir kez yüklenir; istemciler bunları ayrı bir HTTP ucu olmadan
     /// aynı TCP bağlantısından alır.
     avatars: HashMap<String, String>,
+    /// Giden her mesaja konan tekil `id`. İstemci aynı `id`yi ikinci kez
+    /// görürse mesajı atlar (yeniden bağlanmada çift gönderim olmaz).
+    next_message_id: Cell<u64>,
 }
 
 impl App {
@@ -63,6 +68,7 @@ impl App {
             order: vec!["lobby".to_string()],
             next_id: 1,
             avatars: HashMap::new(),
+            next_message_id: Cell::new(1),
         }
     }
 
@@ -105,15 +111,29 @@ impl App {
 
     // ---- gönderim ---------------------------------------------------------------
 
+    /// Giden mesaja tekil `id` ekler ve satır sonuyla kapatır. Yayınlarda bir
+    /// kez çağrılır, böylece odadaki herkes aynı mesaj için aynı `id`yi görür.
+    fn encode(&self, data: &Value) -> String {
+        let id = self.next_message_id.get();
+        self.next_message_id.set(id + 1);
+        let mut value = data.clone();
+        if let Value::Object(map) = &mut value {
+            map.insert("id".to_string(), json!(id));
+        }
+        let mut line = value.to_string();
+        line.push('\n');
+        line
+    }
+
     pub fn send_to(&self, conn: ConnId, data: &Value) {
         if let Some(user) = self.users.get(&conn) {
-            let _ = user.tx.send(data.to_string());
+            let _ = user.tx.send(self.encode(data));
         }
     }
 
     pub fn broadcast(&self, room: &str, data: &Value, exclude: Option<ConnId>) {
         let Some(room) = self.rooms.get(room) else { return };
-        let payload = data.to_string();
+        let payload = self.encode(data);
         for conn in &room.users {
             if Some(*conn) == exclude {
                 continue;
@@ -125,7 +145,7 @@ impl App {
     }
 
     pub fn broadcast_all(&self, data: &Value, exclude: Option<ConnId>) {
-        let payload = data.to_string();
+        let payload = self.encode(data);
         for (conn, user) in &self.users {
             if Some(*conn) == exclude {
                 continue;
@@ -338,12 +358,14 @@ impl App {
             "room": room,
         });
 
+        // Satır sonu + `id` burada eklenir; `get_mut` öncesinde hazırlanır.
+        let payload = self.encode(&notification);
         let Some(user) = self.users.get_mut(&conn) else { return };
-        user.notifications.push(notification.clone());
+        user.notifications.push(notification);
         if user.notifications.len() > 50 {
             user.notifications.remove(0);
         }
-        let _ = user.tx.send(notification.to_string());
+        let _ = user.tx.send(payload);
     }
 }
 

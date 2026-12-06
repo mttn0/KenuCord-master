@@ -1,26 +1,25 @@
-//! Ayırıcısız JSON akışı.
+//! Satır tabanlı JSON akışı.
 //!
-//! Eski istemci (`main.js`) ve eski sunucu (`server.py`) mesajları ayırıcı
-//! olmadan arka arkaya gönderiyor: `{"a":1}{"b":2}`. Eski istemci bunu `'}{'`
-//! aramasıyla bölmeye çalışıyordu ve içinde `}{` geçen mesajlarda bozuluyordu.
+//! Protokol v2: her mesaj tek satır, `\n` ile biter. Eski sürüm ayırıcısız
+//! bitişik nesneleri (`{"a":1}{"b":2}`) süslü parantez sayarak ayırıyordu;
+//! bu, kenar durumlarda (çok büyük mesaj, yarım kalan tampon) kırılgan.
+//! Satır sonu hem sunucuda hem istemcide (`main.js`) aynı şekilde uygulanır.
 //!
-//! Burada süslü parantez/string derinliği sayılarak tam nesneler çıkarılır;
-//! araya konan boşluklar ve satır sonları da tolere edilir.
+//! JSON içindeki gerçek satır sonları `\n` olarak kaçışlandığı için satır
+//! bölme, mesaj içeriğini asla bozmaz.
 
 use serde_json::Value;
 
-/// Tek bir protokol mesajı için üst sınır. Eski sunucu `recv(2048)` yüzünden
-/// bundan çok daha küçük mesajlarda bile bağlantıyı düşürüyordu. Avatar
-/// yüklemesi base64 data URL olarak aynı kanaldan geçtiği için 64 KiB'a
-/// çıkarıldı; sınır hâlâ sabit ve sunucu tarafında ayrıca avatar boyutu
-/// denetleniyor (`session::MAX_AVATAR_BYTES`).
-pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+/// Tek bir satır (protokol mesajı) için üst sınır. Avatar base64 data URL'i
+/// de aynı kanaldan geçtiği için 64 KiB; sunucu ayrıca avatar boyutunu
+/// denetler (`session::MAX_AVATAR_BYTES`).
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// Tek bir değer sınırı aştı; akış senkronizasyonu kayboldu.
+    /// Tek bir satır sınırı aştı; akış senkronizasyonu kayboldu.
     TooLarge,
-    /// Beklenmeyen bayt (JSON nesnesi/dizisi ile başlamıyor) ya da geçersiz JSON.
+    /// Satır geçerli JSON değil.
     Malformed,
 }
 
@@ -38,72 +37,49 @@ impl JsonStream {
         self.buf.extend_from_slice(data);
     }
 
-    /// Tamponda tamamlanmış tüm değerleri sırayla döndürür ve tüketir.
+    /// Tamponda tamamlanmış (`\n` ile bitmiş) tüm satırları sırayla döndürür
+    /// ve tüketir. Boş satırlar yok sayılır.
     pub fn take_values(&mut self) -> Result<Vec<Value>, StreamError> {
         let mut out = Vec::new();
-        while let Some((value, consumed)) = self.next_value()? {
+        while let Some(pos) = self.buf.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            line.pop(); // `\n`
+            let line = trim_ascii(&line);
+            if line.is_empty() {
+                continue;
+            }
+            if line.len() > MAX_LINE_BYTES {
+                return Err(StreamError::TooLarge);
+            }
+            let value: Value =
+                serde_json::from_slice(line).map_err(|_| StreamError::Malformed)?;
             out.push(value);
-            self.buf.drain(..consumed);
+        }
+
+        // Satır sonu gelmeden sınırı aşan veri: akış artık güvenilir değil.
+        if self.buf.len() > MAX_LINE_BYTES {
+            return Err(StreamError::TooLarge);
         }
         Ok(out)
     }
-
-    fn next_value(&self) -> Result<Option<(Value, usize)>, StreamError> {
-        let mut start = 0;
-        while start < self.buf.len() && is_space(self.buf[start]) {
-            start += 1;
-        }
-        if start >= self.buf.len() {
-            return Ok(None);
-        }
-        if self.buf[start] != b'{' && self.buf[start] != b'[' {
-            return Err(StreamError::Malformed);
-        }
-
-        let mut depth: i32 = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-
-        for idx in start..self.buf.len() {
-            let byte = self.buf[idx];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let slice = &self.buf[start..=idx];
-                        if slice.len() > MAX_VALUE_BYTES {
-                            return Err(StreamError::TooLarge);
-                        }
-                        let value: Value =
-                            serde_json::from_slice(slice).map_err(|_| StreamError::Malformed)?;
-                        return Ok(Some((value, idx + 1)));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if self.buf.len() - start > MAX_VALUE_BYTES {
-            return Err(StreamError::TooLarge);
-        }
-        Ok(None)
-    }
 }
 
-fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -111,20 +87,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bitisik_nesneleri_ayirir() {
+    fn satir_basina_bir_mesaj() {
         let mut s = JsonStream::new();
-        s.push(br#"{"a":1}{"a":2}"#);
+        s.push(b"{\"a\":1}\n{\"a\":2}\n");
         let values = s.take_values().unwrap();
         assert_eq!(values.len(), 2);
         assert_eq!(values[1]["a"], 2);
     }
 
     #[test]
-    fn string_icindeki_suslu_parantez_bozmaz() {
+    fn satir_icindeki_suslu_parantez_bozmaz() {
         let mut s = JsonStream::new();
-        s.push(br#"{"msg":"a}{b"}{"msg":"c"}"#);
+        s.push(b"{\"msg\":\"a}{b\"}\n{\"msg\":\"c\"}\n");
         let values = s.take_values().unwrap();
-        assert_eq!(values.len(), 2);
         assert_eq!(values[0]["msg"], "a}{b");
         assert_eq!(values[1]["msg"], "c");
     }
@@ -132,25 +107,39 @@ mod tests {
     #[test]
     fn parcali_gelen_mesaji_bekler() {
         let mut s = JsonStream::new();
-        s.push(br#"{"msg":"merha"#);
+        s.push(b"{\"msg\":\"merha");
         assert!(s.take_values().unwrap().is_empty());
-        s.push(br#"ba"}"#);
+        s.push(b"ba\"}\n");
         let values = s.take_values().unwrap();
         assert_eq!(values[0]["msg"], "merhaba");
     }
 
     #[test]
-    fn satir_sonu_tolere_edilir() {
+    fn crlf_ve_bos_satirlar_tolere_edilir() {
         let mut s = JsonStream::new();
-        s.push(b"{\"a\":1}\n{\"a\":2}\n");
+        s.push(b"{\"a\":1}\r\n\n{\"a\":2}\n");
         assert_eq!(s.take_values().unwrap().len(), 2);
     }
 
     #[test]
-    fn cok_buyuk_mesaj_reddedilir() {
+    fn ayiricisiz_bitisik_nesneler_reddedilir() {
+        let mut s = JsonStream::new();
+        s.push(b"{\"a\":1}{\"a\":2}\n");
+        assert_eq!(s.take_values(), Err(StreamError::Malformed));
+    }
+
+    #[test]
+    fn cok_buyuk_satir_reddedilir() {
         let mut s = JsonStream::new();
         s.push(b"{\"msg\":\"");
-        s.push(&vec![b'x'; MAX_VALUE_BYTES + 10]);
+        s.push(&vec![b'x'; MAX_LINE_BYTES + 10]);
+        assert_eq!(s.take_values(), Err(StreamError::TooLarge));
+    }
+
+    #[test]
+    fn satir_sonu_gelmeden_buyuyen_tampon_reddedilir() {
+        let mut s = JsonStream::new();
+        s.push(&vec![b'x'; MAX_LINE_BYTES + 1]);
         assert_eq!(s.take_values(), Err(StreamError::TooLarge));
     }
 }
