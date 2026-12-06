@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
+use crate::store::HISTORY_LIMIT;
+
 pub type ConnId = u64;
 pub type State = Arc<Mutex<App>>;
 
@@ -53,6 +55,12 @@ pub struct App {
     /// Giden her mesaja konan tekil `id`. İstemci aynı `id`yi ikinci kez
     /// görürse mesajı atlar (yeniden bağlanmada çift gönderim olmaz).
     next_message_id: Cell<u64>,
+    /// Oda başına son mesajlar (istemciye geçmiş olarak gönderilir). Açılışta
+    /// SQLite'tan yüklenir, her yeni mesajda güncellenir.
+    history: HashMap<String, Vec<Value>>,
+    /// Bildirimler RAM'de tutulur; kalıcı yazma için bekleyen kuyruk. Oturum
+    /// döngüsü her mesajdan sonra bunu boşaltır (kilit altında disk I/O yok).
+    pending_notifications: Vec<(String, String)>,
 }
 
 impl App {
@@ -69,6 +77,8 @@ impl App {
             next_id: 1,
             avatars: HashMap::new(),
             next_message_id: Cell::new(1),
+            history: HashMap::new(),
+            pending_notifications: Vec::new(),
         }
     }
 
@@ -179,6 +189,61 @@ impl App {
         self.avatars.insert(username.to_string(), data);
     }
 
+    /// Açılışta SQLite'tan gelen odaları yükler. `lobby` her zaman vardır ve
+    /// listede ilk sırada kalır.
+    pub fn set_rooms(&mut self, rooms: Vec<(String, String, Option<String>)>) {
+        for (name, kind, password) in rooms {
+            if name != "lobby" {
+                self.add_room(&name, &kind, password);
+            }
+        }
+    }
+
+    /// Açılışta SQLite'tan gelen geçmişi yükler (oda başına son `HISTORY_LIMIT`).
+    pub fn set_history(&mut self, room: &str, messages: Vec<Value>) {
+        let mut messages = messages;
+        if messages.len() > HISTORY_LIMIT {
+            messages.drain(..messages.len() - HISTORY_LIMIT);
+        }
+        self.history.insert(room.to_string(), messages);
+    }
+
+    /// Yeni sohbet mesajını geçmişe ekler (sistem mesajları girmez).
+    pub fn push_history(&mut self, room: &str, entry: Value) {
+        let entries = self.history.entry(room.to_string()).or_default();
+        entries.push(entry);
+        while entries.len() > HISTORY_LIMIT {
+            entries.remove(0);
+        }
+    }
+
+    pub fn history_payload(&self, room: &str) -> Value {
+        json!({
+            "type": "room_history",
+            "room": room,
+            "messages": self.history.get(room).cloned().unwrap_or_default(),
+        })
+    }
+
+    /// Bağlantı için kalıcı okunmamış sayaçları yükler.
+    pub fn set_unread(&mut self, conn: ConnId, unread: Vec<(String, u32)>) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            user.unread = unread.into_iter().collect();
+        }
+    }
+
+    /// Bağlantı için kalıcı bildirimleri yükler.
+    pub fn set_notifications(&mut self, conn: ConnId, notifications: Vec<Value>) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            user.notifications = notifications;
+        }
+    }
+
+    /// Biriken bildirim yazmalarını alır (oturum döngüsü SQLite'a yazar).
+    pub fn take_notification_writes(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
     /// Yeni bağlanan istemciye tek mesajda tüm avatarlar.
     pub fn avatar_list_payload(&self) -> Value {
         json!({"type": "avatar_list", "avatars": self.avatars})
@@ -211,6 +276,11 @@ impl App {
 
     pub fn room_list_payload(&self) -> Value {
         json!({"type": "room_list", "rooms": self.public_rooms()})
+    }
+
+    /// Tüm odalar (özel odalar dahil), oluşturulma sırasıyla.
+    pub fn room_names(&self) -> Vec<String> {
+        self.order.clone()
     }
 
     pub fn has_room(&self, name: &str) -> bool {
@@ -306,8 +376,16 @@ impl App {
             .collect()
     }
 
-    /// Bir odadaki mesaj için, o odada olmayan kullanıcılara sayaç + bildirim.
-    pub fn increment_unread(&mut self, room: &str, exclude: Option<ConnId>, sender: &str) {
+    /// Bir odadaki mesaj için, o odada olmayan kullanıcılara okunmamış sayacı artırır.
+    /// Bildirim gönderilmez; çağıran kaydettikten sonra `notify` ile bildirim
+    /// gönderir (kalıcılık istemci bildiriminden önce tamamlansın diye).
+    /// Değişen sayaçları (conn, kullanıcı, oda, sayı) döndürür.
+    pub fn increment_unread(
+        &mut self,
+        room: &str,
+        exclude: Option<ConnId>,
+        sender: &str,
+    ) -> Vec<(ConnId, String, String, u32)> {
         let targets: Vec<ConnId> = self
             .users
             .iter()
@@ -317,18 +395,18 @@ impl App {
             .map(|(conn, _)| *conn)
             .collect();
 
+        let mut changed = Vec::new();
         for conn in targets {
-            if let Some(user) = self.users.get_mut(&conn) {
-                *user.unread.entry(room.to_string()).or_insert(0) += 1;
+            let updated = self.users.get_mut(&conn).map(|user| {
+                let count = user.unread.entry(room.to_string()).or_insert(0);
+                *count += 1;
+                (conn, user.username.clone(), room.to_string(), *count)
+            });
+            if let Some(entry) = updated {
+                changed.push(entry);
             }
-            self.notify(
-                conn,
-                "unread_message",
-                &format!("Yeni mesaj: {room} odasında"),
-                Some(sender),
-                Some(room),
-            );
         }
+        changed
     }
 
     /// Bildirim üretir. Kendi mesajı, kendi odasındaki `unread_message` ve sistem
@@ -357,6 +435,12 @@ impl App {
             "sender": sender,
             "room": room,
         });
+
+        // Kalıcı yazma için kuyruğa ekle (oturum döngüsü boşaltır).
+        if let Some(user) = self.users.get(&conn) {
+            self.pending_notifications
+                .push((user.username.clone(), notification.to_string()));
+        }
 
         // Satır sonu + `id` burada eklenir; `get_mut` öncesinde hazırlanır.
         let payload = self.encode(&notification);

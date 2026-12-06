@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use crate::auth::Accounts;
 use crate::json_stream::{JsonStream, StreamError, MAX_LINE_BYTES};
 use crate::state::{now_ts, App, ConnId, State};
+use crate::store::Store;
 
 /// Sunucu davranış ayarları (ortam değişkenlerinden okunur).
 #[derive(Clone, Copy)]
@@ -46,6 +47,7 @@ pub async fn handle(
     peer: SocketAddr,
     state: State,
     accounts: Arc<Accounts>,
+    store: Arc<Store>,
     config: ServerConfig,
 ) {
     let (mut reader, mut writer) = socket.into_split();
@@ -130,9 +132,21 @@ pub async fn handle(
 
     println!("[+] Kullanıcı bağlandı: {username} ({peer})");
 
+    // Kalıcı kullanıcı durumu: okunmamışlar ve bildirimler yeniden bağlanmada geri gelir.
+    let unread = store.unread(&username).await;
+    let notifications = store
+        .notifications(&username)
+        .await
+        .into_iter()
+        .filter_map(|payload| serde_json::from_str::<Value>(&payload).ok())
+        .collect();
+
     let conn = {
         let mut app = state.lock().await;
-        app.register(username.clone(), tx.clone())
+        let conn = app.register(username.clone(), tx.clone());
+        app.set_unread(conn, unread);
+        app.set_notifications(conn, notifications);
+        conn
     };
 
     {
@@ -150,8 +164,9 @@ pub async fn handle(
             conn,
             &json!({"type": "unread_messages", "unread": app.unread_snapshot(conn)}),
         );
-        // Son adım: kayıtlı avatarlar. Eski mesaj sırası bozulmaz.
+        // Son adımlar: kayıtlı avatarlar ve odanın son mesajları.
         app.send_to(conn, &app.avatar_list_payload());
+        app.send_to(conn, &app.history_payload("lobby"));
     }
 
     // ---- mesaj döngüsü ---------------------------------------------------------
@@ -159,7 +174,8 @@ pub async fn handle(
         match stream.take_values() {
             Ok(values) => {
                 for value in values {
-                    handle_value(&state, &accounts, conn, &username, value).await;
+                    handle_value(&state, &accounts, &store, conn, &username, value).await;
+                    flush_notifications(&state, &store).await;
                 }
             }
             Err(err) => {
@@ -204,6 +220,17 @@ pub async fn handle(
     let _ = writer_task.await;
 }
 
+/// Biriken bildirim yazmalarını SQLite'a boşaltır. Kilit altında disk I/O yok.
+async fn flush_notifications(state: &State, store: &Store) {
+    let pending = {
+        let mut app = state.lock().await;
+        app.take_notification_writes()
+    };
+    for (username, payload) in pending {
+        store.add_notification(&username, &payload).await;
+    }
+}
+
 /// Protokol v2: her mesaj tek satır, sonunda `\n`.
 fn line(value: Value) -> String {
     let mut text = value.to_string();
@@ -240,6 +267,7 @@ fn publish_profile_update(app: &mut App, conn: ConnId, username: &str, avatar: O
 async fn handle_value(
     state: &State,
     accounts: &Accounts,
+    store: &Store,
     conn: ConnId,
     username: &str,
     value: Value,
@@ -256,9 +284,26 @@ async fn handle_value(
     match message_type {
         "message" => {
             let text = text_field("msg");
-            let mut app = state.lock().await;
-            let room = app.room_of(conn);
+            let room = {
+                let app = state.lock().await;
+                app.room_of(conn)
+            };
+            let timestamp = now_ts();
 
+            // Önce diske yaz, sonra yayınla.
+            store
+                .add_message(&room, username, &text, timestamp as i64)
+                .await;
+
+            let mut app = state.lock().await;
+            app.push_history(
+                &room,
+                json!({
+                    "sender": username,
+                    "content": text.clone(),
+                    "timestamp": timestamp,
+                }),
+            );
             app.broadcast(
                 &room,
                 &json!({
@@ -266,8 +311,8 @@ async fn handle_value(
                     "msg": format!("{username}: {text}"),
                     "sender": username,
                     "room": room.clone(),
-                    "timestamp": now_ts(),
-                    "message_content": text,
+                    "timestamp": timestamp,
+                    "message_content": text.clone(),
                     "is_system_message": false,
                 }),
                 None,
@@ -292,43 +337,74 @@ async fn handle_value(
                 }
             }
 
-            app.increment_unread(&room, Some(conn), username);
+            let changed = app.increment_unread(&room, Some(conn), username);
+            drop(app);
+            for (_, target, target_room, count) in &changed {
+                store.save_unread(target, target_room, *count).await;
+            }
+            // Bildirim, kalıcılık tamamlandıktan sonra gönderilir.
+            if !changed.is_empty() {
+                let mut app = state.lock().await;
+                for (target_conn, _, _, _) in &changed {
+                    app.notify(
+                        *target_conn,
+                        "unread_message",
+                        &format!("Yeni mesaj: {room} odasında"),
+                        Some(username),
+                        Some(&room),
+                    );
+                }
+            }
         }
 
         "switch_room" => {
             let target = text_field("room");
             let password = text_field("password");
-            let mut app = state.lock().await;
+            let mut moved = false;
 
-            if !app.has_room(&target) {
-                app.send_to(conn, &json!({"type": "error", "msg": "Oda bulunamadı."}));
-            } else if !app.password_ok(&target, &password) {
-                app.send_to(
-                    conn,
-                    &json!({"type": "room_password_error", "msg": "Şifre hatalı!"}),
-                );
-            } else {
-                let old_room = app.room_of(conn);
-                app.move_user(conn, &old_room, &target);
+            {
+                let mut app = state.lock().await;
 
-                if app.reset_unread(&target, conn) {
-                    let unread = app.unread_snapshot(conn);
-                    app.send_to(conn, &json!({"type": "unread_messages", "unread": unread}));
+                if !app.has_room(&target) {
+                    app.send_to(conn, &json!({"type": "error", "msg": "Oda bulunamadı."}));
+                } else if !app.password_ok(&target, &password) {
+                    app.send_to(
+                        conn,
+                        &json!({"type": "room_password_error", "msg": "Şifre hatalı!"}),
+                    );
+                } else {
+                    let old_room = app.room_of(conn);
+                    app.move_user(conn, &old_room, &target);
+                    moved = true;
+
+                    if app.reset_unread(&target, conn) {
+                        let unread = app.unread_snapshot(conn);
+                        app.send_to(
+                            conn,
+                            &json!({"type": "unread_messages", "unread": unread}),
+                        );
+                    }
+
+                    app.broadcast_system(&old_room, format!("{username} odadan ayrıldı."));
+                    app.broadcast_system(&target, format!("{username} odaya katıldı."));
+
+                    app.send_user_list(&old_room);
+                    app.send_user_list(&target);
+                    // Odaya giren son mesajları görsün.
+                    app.send_to(conn, &app.history_payload(&target));
+
+                    app.notify(
+                        conn,
+                        "room_switch",
+                        &format!("{target} odasına geçiş yaptınız"),
+                        None,
+                        Some(target.as_str()),
+                    );
                 }
+            }
 
-                app.broadcast_system(&old_room, format!("{username} odadan ayrıldı."));
-                app.broadcast_system(&target, format!("{username} odaya katıldı."));
-
-                app.send_user_list(&old_room);
-                app.send_user_list(&target);
-
-                app.notify(
-                    conn,
-                    "room_switch",
-                    &format!("{target} odasına geçiş yaptınız"),
-                    None,
-                    Some(target.as_str()),
-                );
+            if moved {
+                store.save_unread(username, &target, 0).await;
             }
         }
 
@@ -347,25 +423,33 @@ async fn handle_value(
                 .and_then(Value::as_str)
                 .map(str::to_string);
 
-            let mut app = state.lock().await;
-            if app.has_room(&name) {
-                app.send_to(conn, &json!({"type": "error", "msg": "Oda zaten var."}));
-            } else {
-                app.add_room(&name, &kind, password);
-                app.send_to(conn, &json!({"type": "room_created", "room": name.clone()}));
+            let mut created = false;
+            {
+                let mut app = state.lock().await;
+                if app.has_room(&name) {
+                    app.send_to(conn, &json!({"type": "error", "msg": "Oda zaten var."}));
+                } else {
+                    app.add_room(&name, &kind, password.clone());
+                    created = true;
+                    app.send_to(conn, &json!({"type": "room_created", "room": name.clone()}));
 
-                let payload = app.room_list_payload();
-                app.broadcast_all(&payload, None);
+                    let payload = app.room_list_payload();
+                    app.broadcast_all(&payload, None);
 
-                for target in app.all_conns_except(conn) {
-                    app.notify(
-                        target,
-                        "new_room",
-                        &format!("{username} yeni bir oda oluşturdu: {name}"),
-                        Some(username),
-                        Some(name.as_str()),
-                    );
+                    for target in app.all_conns_except(conn) {
+                        app.notify(
+                            target,
+                            "new_room",
+                            &format!("{username} yeni bir oda oluşturdu: {name}"),
+                            Some(username),
+                            Some(name.as_str()),
+                        );
+                    }
                 }
+            }
+
+            if created {
+                store.add_room(&name, &kind, password).await;
             }
         }
 
@@ -396,17 +480,23 @@ async fn handle_value(
 
         "mark_as_read" => {
             let room = text_field("room");
-            let mut app = state.lock().await;
-            if app.reset_unread(&room, conn) {
-                let unread = app.unread_snapshot(conn);
-                app.send_to(conn, &json!({"type": "unread_messages", "unread": unread}));
+            {
+                let mut app = state.lock().await;
+                if app.reset_unread(&room, conn) {
+                    let unread = app.unread_snapshot(conn);
+                    app.send_to(conn, &json!({"type": "unread_messages", "unread": unread}));
+                }
             }
+            store.save_unread(username, &room, 0).await;
         }
 
         "clear_notifications" => {
-            let mut app = state.lock().await;
-            app.clear_notifications(conn);
-            app.send_to(conn, &json!({"type": "notifications_cleared"}));
+            {
+                let mut app = state.lock().await;
+                app.clear_notifications(conn);
+                app.send_to(conn, &json!({"type": "notifications_cleared"}));
+            }
+            store.clear_notifications(username).await;
         }
 
         // Yeni istemci: avatarı sunucuya yükler ve data URL olarak gönderir.

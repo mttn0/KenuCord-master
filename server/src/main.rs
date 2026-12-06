@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use kenucord_server::auth::Accounts;
 use kenucord_server::session::{self, ServerConfig};
 use kenucord_server::state::App;
+use kenucord_server::store::Store;
 
 #[tokio::main]
 async fn main() {
@@ -52,12 +53,41 @@ async fn main() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(3169);
 
+    let store = match Store::open(&db_path) {
+        Ok(store) => Arc::new(store),
+        Err(err) => {
+            eprintln!("[!] Kalıcı durum açılamadı ({db_path}): {err}");
+            std::process::exit(1);
+        }
+    };
+
     let state = Arc::new(Mutex::new(App::new()));
     {
-        // Avatarlar SQLite'ta kalıcı; açılışta belleğe alınır ve yeni
-        // istemcilere `avatar_list` mesajıyla verilir.
+        // Avatarlar, odalar ve son mesajlar SQLite'ta kalıcı; açılışta belleğe alınır.
         let avatars = accounts.avatars_blocking();
-        state.lock().await.set_avatars(avatars);
+        let rooms = store
+            .rooms_blocking()
+            .into_iter()
+            .map(|room| (room.name, room.kind, room.password))
+            .collect();
+        let mut app = state.lock().await;
+        app.set_avatars(avatars);
+        app.set_rooms(rooms);
+        let room_names = app.room_names();
+        for room in room_names {
+            let history = store.history_blocking(&room, kenucord_server::store::HISTORY_LIMIT);
+            let entries = history
+                .into_iter()
+                .map(|msg| {
+                    serde_json::json!({
+                        "sender": msg.sender,
+                        "content": msg.content,
+                        "timestamp": msg.timestamp,
+                    })
+                })
+                .collect();
+            app.set_history(&room, entries);
+        }
     }
     let accounts = Arc::new(accounts);
     let config = ServerConfig::from_env();
@@ -83,8 +113,9 @@ async fn main() {
                 println!("[>] Bağlantı: {peer}");
                 let state = state.clone();
                 let accounts = accounts.clone();
+                let store = store.clone();
                 tokio::spawn(async move {
-                    session::handle(socket, peer, state, accounts, config).await;
+                    session::handle(socket, peer, state, accounts, store, config).await;
                 });
             }
             Err(err) => eprintln!("[!] accept hatası: {err}"),

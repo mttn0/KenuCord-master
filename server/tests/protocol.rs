@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
+    allow_register: bool,
 }
 
 impl Drop for Server {
@@ -28,6 +29,43 @@ impl Drop for Server {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+impl Server {
+    /// Süreci kapatıp aynı veritabanıyla yeni bir süreç başlatır (kalıcılık testi).
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::thread::sleep(Duration::from_millis(150));
+        self.port = free_port();
+        self.child = spawn_server(&self.dir, self.port, self.allow_register);
+    }
+}
+
+fn spawn_server(dir: &Path, port: u16, allow_register: bool) -> Child {
+    let db = dir.join("accounts.db");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kenucord-server"));
+    command
+        .env("KENUCORD_ADDR", "127.0.0.1")
+        .env("KENUCORD_PORT", port.to_string())
+        .env("KENUCORD_DB", db.to_string_lossy().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if allow_register {
+        command.env("KENUCORD_ALLOW_REGISTER", "1");
+    }
+    let child = command.spawn().expect("sunucu başlatılamadı");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "sunucu zamanında açılmadı");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    child
 }
 
 fn free_port() -> u16 {
@@ -64,28 +102,9 @@ fn start_with(users: &[&str], allow_register: bool) -> Server {
     }
 
     let port = free_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_kenucord-server"));
-    command
-        .env("KENUCORD_ADDR", "127.0.0.1")
-        .env("KENUCORD_PORT", port.to_string())
-        .env("KENUCORD_DB", db.to_string_lossy().to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if allow_register {
-        command.env("KENUCORD_ALLOW_REGISTER", "1");
-    }
-    let child = command.spawn().expect("sunucu başlatılamadı");
+    let child = spawn_server(&dir, port, allow_register);
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "sunucu zamanında açılmadı");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    Server { child, port, dir }
+    Server { child, port, dir, allow_register }
 }
 
 struct Client {
@@ -231,6 +250,12 @@ fn giris_dizisi_protokol_v2() {
     let avatars = client.next();
     assert_eq!(avatars["type"], "avatar_list");
     assert_eq!(avatars["avatars"], json!({}));
+
+    // Son olarak odanın kalıcı geçmişi (boş lobby).
+    let history = client.next();
+    assert_eq!(history["type"], "room_history");
+    assert_eq!(history["room"], "lobby");
+    assert_eq!(history["messages"], json!([]));
 }
 
 #[test]
@@ -303,7 +328,7 @@ fn kayit_acildiginda_hesap_olusturur_ve_tekrarini_reddeder() {
 fn satir_ayirici_ve_suslu_parantezli_mesajlar_bozulmaz() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
@@ -332,7 +357,7 @@ fn satir_ayirici_ve_suslu_parantezli_mesajlar_bozulmaz() {
 fn ayiricisiz_mesaj_reddedilir_ve_baglanti_kapanir() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
@@ -352,7 +377,7 @@ fn odalar_sifreler_bildirimler_ve_typing() {
     let server = start_with_users(&["ali", "veli"]);
 
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
@@ -441,7 +466,7 @@ fn odalar_sifreler_bildirimler_ve_typing() {
 fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
     let server = start_with_users(&["ali", "yeni"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
@@ -469,12 +494,12 @@ fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
 fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
     let server = start_with_users(&["ali", "veli"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
     let mut veli = Client::login(server.port, "veli");
-    for _ in 0..6 {
+    for _ in 0..7 {
         veli.next();
     }
 
@@ -499,7 +524,7 @@ fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
 fn gecersiz_avatar_reddedilir() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ali.next();
     }
 
@@ -507,4 +532,60 @@ fn gecersiz_avatar_reddedilir() {
     ali.send(r#"{"type":"set_avatar","avatar":"http://localhost/profile/ali.png"}"#);
     let err = ali.next_of_type("avatar_error");
     assert!(err["msg"].as_str().unwrap_or("").contains("geçersiz"));
+}
+
+#[test]
+fn odalar_mesajlar_ve_okunmamis_yeniden_baslatmada_kalir() {
+    let mut server = start_with_users(&["ali", "veli"]);
+
+    let mut ali = Client::login(server.port, "ali");
+    for _ in 0..7 {
+        ali.next();
+    }
+    ali.send(r#"{"type":"message","msg":"kalici mesaj"}"#);
+    ali.next_message_containing("kalici mesaj");
+
+    ali.send(r#"{"type":"create_room","room":"kalici-oda","room_type":"public"}"#);
+    ali.next_of_type("room_created");
+
+    // veli özel odaya geçer; ali lobby'de mesaj atınca veli'de okunmamış birikir.
+    let mut veli = Client::login(server.port, "veli");
+    for _ in 0..7 {
+        veli.next();
+    }
+    veli.send(r#"{"type":"switch_room","room":"kalici-oda"}"#);
+    veli.next_of_type("room_history");
+
+    ali.send(r#"{"type":"message","msg":"lobby icin"}"#);
+    veli.next_notification("unread_message");
+
+    // Süreç yeniden başlar: her şey aynı SQLite dosyasından geri gelmeli.
+    server.restart();
+
+    let mut ali2 = Client::login(server.port, "ali");
+    let history = ali2.next_of_type("room_history");
+    assert_eq!(history["room"], "lobby");
+    let contents: Vec<String> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap().to_string())
+        .collect();
+    assert!(contents.contains(&"kalici mesaj".to_string()), "{contents:?}");
+    assert!(contents.contains(&"lobby icin".to_string()), "{contents:?}");
+
+    ali2.send(r#"{"type":"get_rooms"}"#);
+    let rooms = ali2.next_of_type("room_list");
+    assert!(
+        rooms["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|room| room == "kalici-oda"),
+        "özel oda yeniden başlatmada kayboldu: {rooms}"
+    );
+
+    let mut veli2 = Client::login(server.port, "veli");
+    let unread = veli2.next_of_type("unread_messages");
+    assert_eq!(unread["unread"]["lobby"], 1, "okunmamış kalıcı değil: {unread}");
 }

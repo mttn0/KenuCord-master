@@ -899,6 +899,25 @@ export function ChatProvider({ children }) {
         }
       },
 
+      // Odaya girince sunucudan gelen son mesajlar (kalıcı geçmiş)
+      room_history: () => {
+        if (message.room !== currentRoom) {
+          return;
+        }
+        const entries = Array.isArray(message.messages) ? message.messages : [];
+        setMessages(
+          entries.map((entry) => ({
+            type: "history",
+            room: message.room,
+            sender: entry.sender,
+            msg: `${entry.sender}: ${entry.content}`,
+            message_content: entry.content,
+            timestamp: entry.timestamp,
+            is_system_message: false,
+          })),
+        );
+      },
+
       // Oda kullanıcı listesi
       room_users: () => {
         // Kullanıcı listesini güncelle

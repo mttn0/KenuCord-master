@@ -12,3 +12,4 @@ pub mod auth;
 pub mod json_stream;
 pub mod session;
 pub mod state;
+pub mod store;
