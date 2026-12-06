@@ -1,0 +1,111 @@
+//! KenuCord TCP sunucusu.
+//!
+//! Kullanım:
+//!   kenucord-server                     # sunucuyu başlatır
+//!   kenucord-server add-user <isim>     # hesap oluşturur (şifre stdin'den okunur)
+//!
+//! Ortam değişkenleri:
+//!   KENUCORD_ADDR            bağlanılacak arayüz (varsayılan `0.0.0.0`)
+//!   KENUCORD_PORT            port (varsayılan `3169`)
+//!   KENUCORD_DB              SQLite dosyası (varsayılan `kenucord.db`)
+//!   KENUCORD_ALLOW_REGISTER  `1` -> protokoldeki `register` mesajı açılır (varsayılan kapalı)
+
+use std::io::Write;
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+use kenucord_server::auth::Accounts;
+use kenucord_server::session::{self, ServerConfig};
+use kenucord_server::state::App;
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let db_path = std::env::var("KENUCORD_DB").unwrap_or_else(|_| "kenucord.db".to_string());
+
+    let accounts = match Accounts::open(&db_path) {
+        Ok(accounts) => accounts,
+        Err(err) => {
+            eprintln!("[!] Veritabanı açılamadı ({db_path}): {err}");
+            std::process::exit(1);
+        }
+    };
+
+    match args.first().map(String::as_str) {
+        Some("add-user") => {
+            add_user(&accounts, args.get(1));
+            return;
+        }
+        Some(other) => {
+            eprintln!("[!] Bilinmeyen komut: {other}");
+            eprintln!("Kullanım: kenucord-server [add-user <kullanıcı adı>]");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+
+    let addr = std::env::var("KENUCORD_ADDR").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let port: u16 = std::env::var("KENUCORD_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3169);
+
+    let state = Arc::new(Mutex::new(App::new()));
+    let accounts = Arc::new(accounts);
+    let config = ServerConfig::from_env();
+
+    let listener = match TcpListener::bind((addr.as_str(), port)).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[!] {addr}:{port} dinlenemedi: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let register_state = if config.allow_register {
+        "açık"
+    } else {
+        "kapalı (hesap açmak için: add-user)"
+    };
+    println!("[+] Server başlatıldı {addr}:{port} (hesaplar: {db_path}, kayıt: {register_state})");
+
+    loop {
+        match listener.accept().await {
+            Ok((socket, peer)) => {
+                println!("[>] Bağlantı: {peer}");
+                let state = state.clone();
+                let accounts = accounts.clone();
+                tokio::spawn(async move {
+                    session::handle(socket, peer, state, accounts, config).await;
+                });
+            }
+            Err(err) => eprintln!("[!] accept hatası: {err}"),
+        }
+    }
+}
+
+fn add_user(accounts: &Accounts, username: Option<&String>) {
+    let Some(username) = username else {
+        eprintln!("Kullanım: kenucord-server add-user <kullanıcı adı>");
+        std::process::exit(2);
+    };
+
+    eprint!("Şifre (ekranda görünür): ");
+    let _ = std::io::stderr().flush();
+
+    let mut password = String::new();
+    if std::io::stdin().read_line(&mut password).is_err() {
+        eprintln!("[!] Şifre okunamadı");
+        std::process::exit(1);
+    }
+
+    match accounts.create_blocking(username, password.trim_end_matches(['\r', '\n'])) {
+        Ok(()) => println!("[+] Hesap oluşturuldu: {username}"),
+        Err(err) => {
+            eprintln!("[!] {err}");
+            std::process::exit(1);
+        }
+    }
+}

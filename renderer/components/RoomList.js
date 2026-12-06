@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useTheme } from '../pages/_app';
+import { useTheme } from '../context/ThemeContext';
 import {
   Box,
   VStack,

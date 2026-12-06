@@ -3,7 +3,7 @@ import { keyframes } from '@emotion/react';
 import { useChatContext } from '../context/ChatContext';
 import { useState, useRef, useEffect } from 'react';
 import { useRouter } from 'next/router';
-import { useTheme } from '../pages/_app';
+import { useTheme } from '../context/ThemeContext';
 
 // Animasyon tanımları
 const fadeInUp = keyframes`

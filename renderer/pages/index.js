@@ -1,21 +1,19 @@
-import { useState, useEffect } from 'react';
-import { Box, Flex, IconButton, useColorMode } from '@chakra-ui/react';
-import { useTheme } from './_app';
-import LoginForm from '../components/loginForm';
+import { Box, Flex } from '@chakra-ui/react';
+import LoginForm from '../components/LoginForm';
 import ChatArea from '../components/ChatArea';
 import RoomList from '../components/RoomList';
 import UserList from '../components/UserList';
 import { useChatContext } from '../context/ChatContext';
-
+import { useTheme } from '../context/ThemeContext';
 
 export default function Home() {
+  // Hook'lar koşullu return'den ÖNCE, her render'da aynı sırada çağrılmalı.
   const { isConnected } = useChatContext();
+  const { isDark, toggleTheme } = useTheme();
 
   if (!isConnected) {
     return <LoginForm />;
   }
-
-  const { isDark, toggleTheme } = useTheme();
 
   return (
     <Flex h="100vh" overflow="hidden" bg="bg-app">

@@ -1,0 +1,394 @@
+//! Bağlantı başına oturum: kimlik doğrulama, mesaj döngüsü, temizlik.
+//!
+//! El sıkışma eski protokolle aynıdır: istemci ilk mesaj olarak
+//! `{"username":..., "password":...}` gönderir. Ek olarak `{"type":"register",...}`
+//! kabul edilir (mevcut istemci bunu göndermez, ileride kayıt ekranı için hazır).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::auth::Accounts;
+use crate::json_stream::{JsonStream, StreamError, MAX_VALUE_BYTES};
+use crate::state::{now_ts, ConnId, State};
+
+/// Sunucu davranış ayarları (ortam değişkenlerinden okunur).
+#[derive(Clone, Copy)]
+pub struct ServerConfig {
+    /// Protokoldeki `register` mesajı. Varsayılan **kapalı**: istemcide kayıt
+    /// ekranı yok ve uç nokta, kimlik doğrulaması olmadan hesap açılmasına izin
+    /// verirdi. `KENUCORD_ALLOW_REGISTER=1` ile açılır; normalde hesaplar
+    /// `kenucord-server add-user` ile açılır.
+    pub allow_register: bool,
+}
+
+impl ServerConfig {
+    pub fn from_env() -> Self {
+        let allow_register = std::env::var("KENUCORD_ALLOW_REGISTER")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            })
+            .unwrap_or(false);
+        Self { allow_register }
+    }
+}
+
+pub async fn handle(
+    socket: TcpStream,
+    peer: SocketAddr,
+    state: State,
+    accounts: Arc<Accounts>,
+    config: ServerConfig,
+) {
+    let (mut reader, mut writer) = socket.into_split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if writer.write_all(payload.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let mut stream = JsonStream::new();
+    let mut chunk = [0u8; 4096];
+
+    // ---- el sıkışma: giriş veya kayıt -------------------------------------------
+    let username = 'handshake: loop {
+        let values = match stream.take_values() {
+            Ok(values) => values,
+            Err(_) => {
+                drop(tx);
+                let _ = writer_task.await;
+                return;
+            }
+        };
+
+        for value in values {
+            let username = value
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let password = value
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            if value.get("type").and_then(Value::as_str) == Some("register") {
+                let payload = if !config.allow_register {
+                    json!({
+                        "type": "register_error",
+                        "msg": "Kayıt bu sunucuda kapalı."
+                    })
+                } else {
+                    match accounts.create(&username, &password).await {
+                        Ok(()) => json!({"type": "register_ok", "username": username}),
+                        Err(err) => json!({"type": "register_error", "msg": err.to_string()}),
+                    }
+                };
+                let _ = tx.send(payload.to_string());
+                continue;
+            }
+
+            if !accounts.verify(&username, &password).await {
+                eprintln!("[!] Başarısız giriş denemesi: {username} ({peer})");
+                let _ = tx.send(
+                    json!({"type": "auth_error", "msg": "Kullanıcı adı veya şifre hatalı!"})
+                        .to_string(),
+                );
+                drop(tx);
+                let _ = writer_task.await;
+                return;
+            }
+
+            break 'handshake username;
+        }
+
+        match reader.read(&mut chunk).await {
+            Ok(n) if n > 0 => stream.push(&chunk[..n]),
+            _ => {
+                drop(tx);
+                let _ = writer_task.await;
+                return;
+            }
+        }
+    };
+
+    println!("[+] Kullanıcı bağlandı: {username} ({peer})");
+
+    let conn = {
+        let mut app = state.lock().await;
+        app.register(username.clone(), tx.clone())
+    };
+
+    {
+        let app = state.lock().await;
+        app.broadcast_system("lobby", format!("{username} sohbete katıldı."));
+        app.send_user_list("lobby");
+        app.send_to(
+            conn,
+            &json!({
+                "type": "notification_history",
+                "notifications": app.notifications_snapshot(conn),
+            }),
+        );
+        app.send_to(
+            conn,
+            &json!({"type": "unread_messages", "unread": app.unread_snapshot(conn)}),
+        );
+    }
+
+    // ---- mesaj döngüsü ---------------------------------------------------------
+    'session: loop {
+        match stream.take_values() {
+            Ok(values) => {
+                for value in values {
+                    handle_value(&state, conn, &username, value).await;
+                }
+            }
+            Err(err) => {
+                let msg = match err {
+                    StreamError::TooLarge => {
+                        format!("Mesaj çok büyük (üst sınır {MAX_VALUE_BYTES} bayt).")
+                    }
+                    StreamError::Malformed => "Geçersiz mesaj formatı.".to_string(),
+                };
+                eprintln!("[!] {username}: {msg}");
+                let _ = tx.send(json!({"type": "error", "msg": msg}).to_string());
+                break 'session;
+            }
+        }
+
+        match reader.read(&mut chunk).await {
+            Ok(n) if n > 0 => stream.push(&chunk[..n]),
+            _ => break 'session,
+        }
+    }
+
+    // ---- temizlik --------------------------------------------------------------
+    let leaving = {
+        let mut app = state.lock().await;
+        app.unregister(conn)
+    };
+
+    if let Some((username, room)) = leaving {
+        let app = state.lock().await;
+        // Eski sunucudaki gibi alan eklenmez: istemci bunu "içinde ':' yok" diye
+        // sistem mesajı sayar ve bildirim tetiklemez.
+        app.broadcast(
+            &room,
+            &json!({"type": "message", "msg": format!("{username} bağlantıyı kesti.")}),
+            None,
+        );
+        app.send_user_list(&room);
+        println!("[-] Bağlantı kapandı: {username}");
+    }
+
+    drop(tx);
+    let _ = writer_task.await;
+}
+
+async fn handle_value(state: &State, conn: ConnId, username: &str, value: Value) {
+    let message_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let text_field = |key: &str| -> String {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    match message_type {
+        "message" => {
+            let text = text_field("msg");
+            let mut app = state.lock().await;
+            let room = app.room_of(conn);
+
+            app.broadcast(
+                &room,
+                &json!({
+                    "type": "message",
+                    "msg": format!("{username}: {text}"),
+                    "sender": username,
+                    "room": room.clone(),
+                    "timestamp": now_ts(),
+                    "message_content": text,
+                    "is_system_message": false,
+                }),
+                None,
+            );
+
+            let mentions: Vec<&str> = text
+                .split_whitespace()
+                .filter(|word| word.starts_with('@') && word.len() > 1)
+                .map(|word| &word[1..])
+                .collect();
+
+            if !mentions.is_empty() {
+                let targets = app.conns_named(&mentions, conn, username);
+                for target in targets {
+                    app.notify(
+                        target,
+                        "mention",
+                        &format!("{username} senden bahsetti: {text}"),
+                        Some(username),
+                        Some(&room),
+                    );
+                }
+            }
+
+            app.increment_unread(&room, Some(conn), username);
+        }
+
+        "switch_room" => {
+            let target = text_field("room");
+            let password = text_field("password");
+            let mut app = state.lock().await;
+
+            if !app.has_room(&target) {
+                app.send_to(conn, &json!({"type": "error", "msg": "Oda bulunamadı."}));
+            } else if !app.password_ok(&target, &password) {
+                app.send_to(
+                    conn,
+                    &json!({"type": "room_password_error", "msg": "Şifre hatalı!"}),
+                );
+            } else {
+                let old_room = app.room_of(conn);
+                app.move_user(conn, &old_room, &target);
+
+                if app.reset_unread(&target, conn) {
+                    let unread = app.unread_snapshot(conn);
+                    app.send_to(conn, &json!({"type": "unread_messages", "unread": unread}));
+                }
+
+                app.broadcast_system(&old_room, format!("{username} odadan ayrıldı."));
+                app.broadcast_system(&target, format!("{username} odaya katıldı."));
+
+                app.send_user_list(&old_room);
+                app.send_user_list(&target);
+
+                app.notify(
+                    conn,
+                    "room_switch",
+                    &format!("{target} odasına geçiş yaptınız"),
+                    None,
+                    Some(target.as_str()),
+                );
+            }
+        }
+
+        "create_room" => {
+            let name = text_field("room");
+            let kind = {
+                let kind = text_field("room_type");
+                if kind.is_empty() {
+                    "public".to_string()
+                } else {
+                    kind
+                }
+            };
+            let password = value
+                .get("password")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            let mut app = state.lock().await;
+            if app.has_room(&name) {
+                app.send_to(conn, &json!({"type": "error", "msg": "Oda zaten var."}));
+            } else {
+                app.add_room(&name, &kind, password);
+                app.send_to(conn, &json!({"type": "room_created", "room": name.clone()}));
+
+                let payload = app.room_list_payload();
+                app.broadcast_all(&payload, None);
+
+                for target in app.all_conns_except(conn) {
+                    app.notify(
+                        target,
+                        "new_room",
+                        &format!("{username} yeni bir oda oluşturdu: {name}"),
+                        Some(username),
+                        Some(name.as_str()),
+                    );
+                }
+            }
+        }
+
+        "get_rooms" => {
+            let app = state.lock().await;
+            let payload = app.room_list_payload();
+            app.send_to(conn, &payload);
+        }
+
+        "typing_status" => {
+            let is_typing = value
+                .get("is_typing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let app = state.lock().await;
+            let room = app.room_of(conn);
+            app.broadcast(
+                &room,
+                &json!({
+                    "type": "typing_status",
+                    "username": username,
+                    "room": room.clone(),
+                    "is_typing": is_typing,
+                }),
+                Some(conn),
+            );
+        }
+
+        "mark_as_read" => {
+            let room = text_field("room");
+            let mut app = state.lock().await;
+            if app.reset_unread(&room, conn) {
+                let unread = app.unread_snapshot(conn);
+                app.send_to(conn, &json!({"type": "unread_messages", "unread": unread}));
+            }
+        }
+
+        "clear_notifications" => {
+            let mut app = state.lock().await;
+            app.clear_notifications(conn);
+            app.send_to(conn, &json!({"type": "notifications_cleared"}));
+        }
+
+        "profile_picture_update" => {
+            let timestamp = value.get("timestamp").cloned().unwrap_or(Value::Null);
+            let mut app = state.lock().await;
+            app.broadcast_all(
+                &json!({
+                    "type": "profile_picture_update",
+                    "username": username,
+                    "timestamp": timestamp,
+                }),
+                None,
+            );
+            for target in app.all_conns_except(conn) {
+                app.notify(
+                    target,
+                    "profile_update",
+                    &format!("{username} profil fotoğrafını güncelledi"),
+                    Some(username),
+                    None,
+                );
+            }
+        }
+
+        // Eski sunucu bilinmeyen tipte bağlantıyı düşürüyordu; burada yok sayılır.
+        _ => {}
+    }
+}

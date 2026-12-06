@@ -17,7 +17,7 @@ import {
 } from '@chakra-ui/react';
 import { keyframes } from '@emotion/react';
 import { MoonIcon, SunIcon } from '@chakra-ui/icons';
-import { useTheme } from '../pages/_app';
+import { useTheme } from '../context/ThemeContext';
 import { useChatContext } from '../context/ChatContext';
 
 // Animasyon tanımları

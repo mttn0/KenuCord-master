@@ -5,9 +5,9 @@
     "main": "main.js",
     "scripts": {
         "dev": "concurrently \"npm run dev:next\" \"npm run dev:electron\"",
-        "dev:next": "cd renderer && next dev",
+        "dev:next": "npm --prefix renderer run dev",
         "dev:electron": "electron .",
-        "build": "cd renderer && next build && next export",
+        "build": "npm --prefix renderer run build",
         "start": "electron .",
         "package": "electron-builder",
         "postinstall": "electron-builder install-app-deps"

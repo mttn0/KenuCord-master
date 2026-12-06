@@ -11,6 +11,14 @@ out/
 dist/
 dist_electron/
 
+# Rust
+target/
+
+# SQLite veritabanı
+*.db
+*.db-journal
+*.db-wal
+
 # Testing
 coverage/
 .nyc_output/
@@ -65,4 +73,7 @@ var/
 
 # Uploads directory content (keep directory)
 uploads/*
-!uploads/.gitkeep 
+!uploads/.gitkeep
+
+# Yerel çalışma notları (repoya girmemeli)
+PLAN.md 
