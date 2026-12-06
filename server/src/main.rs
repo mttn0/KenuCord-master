@@ -53,6 +53,12 @@ async fn main() {
         .unwrap_or(3169);
 
     let state = Arc::new(Mutex::new(App::new()));
+    {
+        // Avatarlar SQLite'ta kalıcı; açılışta belleğe alınır ve yeni
+        // istemcilere `avatar_list` mesajıyla verilir.
+        let avatars = accounts.avatars_blocking();
+        state.lock().await.set_avatars(avatars);
+    }
     let accounts = Arc::new(accounts);
     let config = ServerConfig::from_env();
 

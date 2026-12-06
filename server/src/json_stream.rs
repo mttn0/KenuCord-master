@@ -10,8 +10,11 @@
 use serde_json::Value;
 
 /// Tek bir protokol mesajı için üst sınır. Eski sunucu `recv(2048)` yüzünden
-/// bundan çok daha küçük mesajlarda bile bağlantıyı düşürüyordu.
-pub const MAX_VALUE_BYTES: usize = 16 * 1024;
+/// bundan çok daha küçük mesajlarda bile bağlantıyı düşürüyordu. Avatar
+/// yüklemesi base64 data URL olarak aynı kanaldan geçtiği için 64 KiB'a
+/// çıkarıldı; sınır hâlâ sabit ve sunucu tarafında ayrıca avatar boyutu
+/// denetleniyor (`session::MAX_AVATAR_BYTES`).
+pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {

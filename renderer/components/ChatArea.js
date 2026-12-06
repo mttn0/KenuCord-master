@@ -50,31 +50,10 @@ export default function ChatArea({ toggleTheme, isDark }) {
     currentRoom, 
     sendMessage, 
     typingUsers, 
-    handleTyping 
+    handleTyping,
+    avatars
   } = useChatContext();
   const messagesEndRef = useRef(null);
-  const [profileTimestamps, setProfileTimestamps] = useState({});
-  
-  // Profil fotoğrafı güncellemelerini dinle
-  useEffect(() => {
-    const handleProfileUpdate = (event) => {
-      const { username, timestamp } = event.detail;
-      console.log(`ChatArea: Profil güncelleme alındı: ${username}, timestamp: ${timestamp}`);
-      
-      // Profil zaman damgalarını güncelle
-      setProfileTimestamps(prev => ({
-        ...prev,
-        [username]: timestamp
-      }));
-    };
-    
-    // Yerel olayı dinle
-    window.addEventListener('profileUpdated', handleProfileUpdate);
-    
-    return () => {
-      window.removeEventListener('profileUpdated', handleProfileUpdate);
-    };
-  }, []);
 
   const handleSendMessage = (e) => {
     e.preventDefault();
@@ -306,7 +285,7 @@ export default function ChatArea({ toggleTheme, isDark }) {
                 <Avatar
                   size="sm"
                   name={group.user}
-                  src={`http://localhost/profile/${group.user}.png${profileTimestamps[group.user] ? `?t=${profileTimestamps[group.user]}` : ''}`}
+                  src={avatars[group.user]}
                 />
                 
                 <VStack align="flex-start" spacing={1} flex={1}>

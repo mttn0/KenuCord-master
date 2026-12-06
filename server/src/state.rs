@@ -44,6 +44,10 @@ pub struct App {
     /// Oda listesi sırası (eski sunucudaki dict ekleme sırasına denk gelir).
     order: Vec<String>,
     next_id: ConnId,
+    /// Kalıcı avatarlar: kullanıcı adı -> `data:image/...;base64,...`. Açılışta
+    /// SQLite'tan bir kez yüklenir; istemciler bunları ayrı bir HTTP ucu olmadan
+    /// aynı TCP bağlantısından alır.
+    avatars: HashMap<String, String>,
 }
 
 impl App {
@@ -53,7 +57,13 @@ impl App {
             "lobby".to_string(),
             Room { kind: "public".to_string(), password: None, users: HashSet::new() },
         );
-        Self { users: HashMap::new(), rooms, order: vec!["lobby".to_string()], next_id: 1 }
+        Self {
+            users: HashMap::new(),
+            rooms,
+            order: vec!["lobby".to_string()],
+            next_id: 1,
+            avatars: HashMap::new(),
+        }
     }
 
     // ---- bağlantı yaşam döngüsü -------------------------------------------------
@@ -138,6 +148,20 @@ impl App {
             }),
             None,
         );
+    }
+
+    /// Açılışta veritabanından gelen avatarları duruma yükler.
+    pub fn set_avatars(&mut self, avatars: Vec<(String, String)>) {
+        self.avatars = avatars.into_iter().collect();
+    }
+
+    pub fn set_avatar(&mut self, username: &str, data: String) {
+        self.avatars.insert(username.to_string(), data);
+    }
+
+    /// Yeni bağlanan istemciye tek mesajda tüm avatarlar.
+    pub fn avatar_list_payload(&self) -> Value {
+        json!({"type": "avatar_list", "avatars": self.avatars})
     }
 
     pub fn send_user_list(&self, room: &str) {

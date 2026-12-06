@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::auth::Accounts;
 use crate::json_stream::{JsonStream, StreamError, MAX_VALUE_BYTES};
-use crate::state::{now_ts, ConnId, State};
+use crate::state::{now_ts, App, ConnId, State};
 
 /// Sunucu davranış ayarları (ortam değişkenlerinden okunur).
 #[derive(Clone, Copy)]
@@ -148,6 +148,8 @@ pub async fn handle(
             conn,
             &json!({"type": "unread_messages", "unread": app.unread_snapshot(conn)}),
         );
+        // Son adım: kayıtlı avatarlar. Eski mesaj sırası bozulmaz.
+        app.send_to(conn, &app.avatar_list_payload());
     }
 
     // ---- mesaj döngüsü ---------------------------------------------------------
@@ -155,7 +157,7 @@ pub async fn handle(
         match stream.take_values() {
             Ok(values) => {
                 for value in values {
-                    handle_value(&state, conn, &username, value).await;
+                    handle_value(&state, &accounts, conn, &username, value).await;
                 }
             }
             Err(err) => {
@@ -200,7 +202,39 @@ pub async fn handle(
     let _ = writer_task.await;
 }
 
-async fn handle_value(state: &State, conn: ConnId, username: &str, value: Value) {
+/// Avatar verisi data URL olarak saklanır; tek mesaj 64 KiB sınırının altında kalmalı.
+pub const MAX_AVATAR_BYTES: usize = 60 * 1024;
+
+/// Avatar değişimini herkese duyurur ve diğer istemcilere bildirim gönderir.
+/// `avatar` `None` ise yalnızca önbellek tazeleme ipucu yayınlanır.
+fn publish_profile_update(app: &mut App, conn: ConnId, username: &str, avatar: Option<&str>) {
+    let mut payload = json!({
+        "type": "profile_picture_update",
+        "username": username,
+        "timestamp": now_ts(),
+    });
+    if let Some(avatar) = avatar {
+        payload["avatar"] = json!(avatar);
+    }
+    app.broadcast_all(&payload, None);
+    for target in app.all_conns_except(conn) {
+        app.notify(
+            target,
+            "profile_update",
+            &format!("{username} profil fotoğrafını güncelledi"),
+            Some(username),
+            None,
+        );
+    }
+}
+
+async fn handle_value(
+    state: &State,
+    accounts: &Accounts,
+    conn: ConnId,
+    username: &str,
+    value: Value,
+) {
     let message_type = value.get("type").and_then(Value::as_str).unwrap_or("");
     let text_field = |key: &str| -> String {
         value
@@ -366,26 +400,42 @@ async fn handle_value(state: &State, conn: ConnId, username: &str, value: Value)
             app.send_to(conn, &json!({"type": "notifications_cleared"}));
         }
 
-        "profile_picture_update" => {
-            let timestamp = value.get("timestamp").cloned().unwrap_or(Value::Null);
-            let mut app = state.lock().await;
-            app.broadcast_all(
-                &json!({
-                    "type": "profile_picture_update",
-                    "username": username,
-                    "timestamp": timestamp,
-                }),
-                None,
-            );
-            for target in app.all_conns_except(conn) {
-                app.notify(
-                    target,
-                    "profile_update",
-                    &format!("{username} profil fotoğrafını güncelledi"),
-                    Some(username),
-                    None,
+        // Yeni istemci: avatarı sunucuya yükler ve data URL olarak gönderir.
+        // Kalıcı olarak SQLite'a yazılır, ardından herkese yayınlanır.
+        "set_avatar" => {
+            let avatar = text_field("avatar");
+            let valid = avatar.starts_with("data:image/")
+                && avatar.contains(";base64,")
+                && avatar.len() <= MAX_AVATAR_BYTES;
+            if !valid {
+                eprintln!("[!] {username}: geçersiz avatar verisi ({} bayt)", avatar.len());
+                let app = state.lock().await;
+                app.send_to(
+                    conn,
+                    &json!({"type": "avatar_error", "msg": "Avatar verisi geçersiz veya çok büyük."}),
                 );
+                return;
             }
+
+            if let Err(err) = accounts.set_avatar(username, &avatar).await {
+                eprintln!("[!] Avatar kaydedilemedi ({username}): {err}");
+                let app = state.lock().await;
+                app.send_to(
+                    conn,
+                    &json!({"type": "avatar_error", "msg": "Avatar kaydedilemedi."}),
+                );
+                return;
+            }
+
+            let mut app = state.lock().await;
+            app.set_avatar(username, avatar.clone());
+            publish_profile_update(&mut app, conn, username, Some(&avatar));
+        }
+
+        // Eski istemcilerden gelebilir: yalnızca önbellek tazeleme ipucu, veri yok.
+        "profile_picture_update" => {
+            let mut app = state.lock().await;
+            publish_profile_update(&mut app, conn, username, None);
         }
 
         // Eski sunucu bilinmeyen tipte bağlantıyı düşürüyordu; burada yok sayılır.

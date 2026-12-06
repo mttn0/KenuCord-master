@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use kenucord_server::auth::Accounts;
+use kenucord_server::json_stream::MAX_VALUE_BYTES;
 
 const PASSWORD: &str = "pw123456";
 
@@ -232,6 +233,11 @@ fn giris_dizisi_eski_protokole_uyar() {
     let unread = client.next();
     assert_eq!(unread["type"], "unread_messages");
     assert_eq!(unread["unread"], json!({}));
+
+    // Avatarlar aynı bağlantıdan gelir; ayrı HTTP/PHP ucu yok.
+    let avatars = client.next();
+    assert_eq!(avatars["type"], "avatar_list");
+    assert_eq!(avatars["avatars"], json!({}));
 }
 
 #[test]
@@ -302,7 +308,7 @@ fn kayit_acildiginda_hesap_olusturur_ve_tekrarini_reddeder() {
 fn bitisik_ve_suslu_parantezli_mesajlar_bozulmaz() {
     let server = start_with_users(&["ali"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..4 {
+    for _ in 0..5 {
         ali.next();
     }
 
@@ -333,7 +339,7 @@ fn odalar_sifreler_bildirimler_ve_typing() {
     let server = start_with_users(&["ali", "veli"]);
 
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..4 {
+    for _ in 0..5 {
         ali.next();
     }
 
@@ -421,11 +427,14 @@ fn odalar_sifreler_bildirimler_ve_typing() {
 fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
     let server = start_with_users(&["ali", "yeni"]);
     let mut ali = Client::login(server.port, "ali");
-    for _ in 0..4 {
+    for _ in 0..5 {
         ali.next();
     }
 
-    let payload = format!(r#"{{"type":"message","msg":"{}"}}"#, "x".repeat(20_000));
+    let payload = format!(
+        r#"{{"type":"message","msg":"{}"}}"#,
+        "x".repeat(MAX_VALUE_BYTES + 1024)
+    );
     ali.send(&payload);
 
     let mut saw_error = false;
@@ -439,4 +448,48 @@ fn cok_buyuk_mesaj_hata_doner_ve_baglanti_kapanir() {
     // sunucu ayakta kalmalı: yeni istemci bağlanabiliyor
     let mut yeni = Client::login(server.port, "yeni");
     assert_eq!(yeni.next()["msg"], "yeni sohbete katıldı.");
+}
+
+#[test]
+fn avatar_yuklenir_yayinlanir_ve_yeniden_baglaniyor() {
+    let server = start_with_users(&["ali", "veli"]);
+    let mut ali = Client::login(server.port, "ali");
+    for _ in 0..5 {
+        ali.next();
+    }
+
+    let mut veli = Client::login(server.port, "veli");
+    for _ in 0..5 {
+        veli.next();
+    }
+
+    let avatar = "data:image/png;base64,AAAA";
+    ali.send(&format!(r#"{{"type":"set_avatar","avatar":"{avatar}"}}"#));
+
+    // Gönderen de dahil herkes güncellemeyi alır.
+    let update = veli.next_of_type("profile_picture_update");
+    assert_eq!(update["username"], "ali");
+    assert_eq!(update["avatar"], avatar);
+
+    let own = ali.next_of_type("profile_picture_update");
+    assert_eq!(own["avatar"], avatar);
+
+    // Avatar SQLite'ta kalıcı: yeni bağlanan istemci avatar_list ile alır.
+    let mut yeni = Client::login(server.port, "veli");
+    let list = yeni.next_of_type("avatar_list");
+    assert_eq!(list["avatars"]["ali"], avatar);
+}
+
+#[test]
+fn gecersiz_avatar_reddedilir() {
+    let server = start_with_users(&["ali"]);
+    let mut ali = Client::login(server.port, "ali");
+    for _ in 0..5 {
+        ali.next();
+    }
+
+    // data URL olmayan veri kabul edilmez.
+    ali.send(r#"{"type":"set_avatar","avatar":"http://localhost/profile/ali.png"}"#);
+    let err = ali.next_of_type("avatar_error");
+    assert!(err["msg"].as_str().unwrap_or("").contains("geçersiz"));
 }

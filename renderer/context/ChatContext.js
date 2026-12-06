@@ -18,6 +18,9 @@ export function ChatProvider({ children }) {
   const [username, setUsername] = useState("");
   const [messages, setMessages] = useState([]);
   const [users, setUsers] = useState([]);
+  // Kullanıcı adı -> data URL. Sunucu girişte `avatar_list`, değişimde
+  // `profile_picture_update` ile gönderir; ayrı bir HTTP/PHP ucu yoktur.
+  const [avatars, setAvatars] = useState({});
   const [rooms, setRooms] = useState(["lobby"]);
   const [currentRoom, setCurrentRoom] = useState("lobby");
 
@@ -484,6 +487,17 @@ export function ChatProvider({ children }) {
     }
   };
 
+  // Avatarı sunucuya yükle: aynı TCP kanalı, data URL olarak.
+  const setAvatar = async (dataUrl) => {
+    const response = await window.chatAPI.sendMessage(
+      JSON.stringify({ type: "set_avatar", avatar: dataUrl }),
+    );
+    if (!response.success) {
+      throw new Error(response.error || "Avatar gönderilemedi");
+    }
+    setAvatars((prev) => ({ ...prev, [username]: dataUrl }));
+  };
+
   // Oda değiştirme
   const switchRoom = async (room, password = null) => {
     try {
@@ -743,7 +757,8 @@ export function ChatProvider({ children }) {
 
     // Mesaj tipini kontrol et
     const messageType = message.type || "unknown";
-    console.log(`Gelen mesaj (${messageType}):`, message);
+    // Avatar gövdesi base64 olabilir; konsola tamamını yazma.
+    console.log(`Gelen mesaj (${messageType}):`, message.avatar ? "[avatar]" : message);
 
     // Mesaj işleyici fonksiyonları - Kod tekrarını azaltmak için
     const messageHandlers = {
@@ -943,16 +958,21 @@ export function ChatProvider({ children }) {
         }
       },
 
-      // Profil fotoğrafı güncelleme
+      // Profil fotoğrafları: sunucudan gelen data URL'ler
+      avatar_list: () => {
+        if (message.avatars && typeof message.avatars === "object") {
+          setAvatars({ ...message.avatars });
+        }
+      },
+
       profile_picture_update: () => {
-        // Profil fotoğrafı güncellemesi bildirimini yerel event olarak ilet
-        const profileUpdatedEvent = new CustomEvent("profileUpdated", {
-          detail: {
-            username: message.username,
-            timestamp: message.timestamp,
-          },
-        });
-        window.dispatchEvent(profileUpdatedEvent);
+        if (typeof message.username === "string" && typeof message.avatar === "string") {
+          setAvatars((prev) => ({ ...prev, [message.username]: message.avatar }));
+        }
+      },
+
+      avatar_error: () => {
+        showErrorToast("Avatar", message.msg || "Avatar yüklenemedi.");
       },
 
       // Bildirim
@@ -1225,8 +1245,20 @@ export function ChatProvider({ children }) {
     setUnreadMessages({});
     setTotalUnreadCount(0);
     setHasMentions(false);
+    setAvatars({});
 
     window.chatAPI.removeAllListeners();
+  };
+
+  // Çıkış: bağlantıyı kapatır ve durumu sıfırlar; uygulama giriş ekranına döner.
+  const logout = async () => {
+    try {
+      await disconnect();
+    } catch (error) {
+      console.error("Çıkışta bağlantı kapatma hatası:", error);
+    }
+    setUsername("");
+    handleDisconnect();
   };
 
   // Component unmount olurken bağlantıyı temizle
@@ -1378,6 +1410,9 @@ export function ChatProvider({ children }) {
         username,
         messages,
         users,
+        avatars,
+        setAvatar,
+        logout,
         rooms,
         currentRoom,
         connect,

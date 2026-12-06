@@ -1,8 +1,7 @@
 import { Box, VStack, Heading, List, ListItem, Text, Avatar, Flex, Badge, useDisclosure, Modal, ModalOverlay, ModalContent, ModalHeader, ModalBody, ModalCloseButton, Button, Input, useToast, AlertDialog, AlertDialogBody, AlertDialogFooter, AlertDialogHeader, AlertDialogContent, AlertDialogOverlay } from '@chakra-ui/react';
 import { keyframes } from '@emotion/react';
 import { useChatContext } from '../context/ChatContext';
-import { useState, useRef, useEffect } from 'react';
-import { useRouter } from 'next/router';
+import { useState, useRef } from 'react';
 import { useTheme } from '../context/ThemeContext';
 
 // Animasyon tanımları
@@ -18,7 +17,7 @@ const pulse = keyframes`
 `;
 
 export default function UserList() {
-  const { users, username: currentUser, logout } = useChatContext();
+  const { users, username: currentUser, avatars, setAvatar, logout } = useChatContext();
   const { isDark } = useTheme();
   const { isOpen, onOpen, onClose } = useDisclosure();
   const { 
@@ -30,39 +29,6 @@ export default function UserList() {
   const cancelRef = useRef(null);
   const toast = useToast();
   const [isUploading, setIsUploading] = useState(false);
-  const [profileTimestamps, setProfileTimestamps] = useState({});
-  const router = useRouter();
-  
-  // Uzaktan profil resmi güncellemelerini dinle
-  useEffect(() => {
-    // WebSocket mesajlarını dinlemek için ChatContext ile bağlan
-    const handleProfileUpdate = (event) => {
-      const { username, timestamp } = event.detail;
-      console.log(`Profil güncelleme alındı: ${username}, timestamp: ${timestamp}`);
-      
-      // Profil zaman damgalarını güncelle
-      setProfileTimestamps(prev => ({
-        ...prev,
-        [username]: timestamp
-      }));
-      
-      // Tüm avatar görüntülerini güncelle
-      const allAvatarElements = document.querySelectorAll(`img[src^="http://localhost/profile/"]`);
-      allAvatarElements.forEach(element => {
-        if (element.src.includes(`/${username}.png`)) {
-          element.src = `http://localhost/profile/${username}.png?t=${timestamp}`;
-        }
-      });
-    };
-    
-    // Yerel olayı dinle (aynı sayfadaki diğer bileşenlerden)
-    window.addEventListener('profileUpdated', handleProfileUpdate);
-    
-    // Temizlik yaparak olay dinleyiciyi kaldır
-    return () => {
-      window.removeEventListener('profileUpdated', handleProfileUpdate);
-    };
-  }, []);
   
   const handleUserClick = (user) => {
     if (user === currentUser) {
@@ -75,11 +41,34 @@ export default function UserList() {
     fileInputRef.current.click();
   };
 
-// Client tarafı (React) - handleFileChange fonksiyonu
-
-// React - UserList.js içinde handleFileChange fonksiyonu
-
-// React - UserList.js içinde handleFileChange fonksiyonu
+  // Seçilen resmi tarayıcıda 128 px'e küçültüp data URL'e çevirir. Avatar
+  // sunucuya aynı TCP kanalından gider; küçük olması için JPEG kullanılır.
+  const fileToAvatarDataUrl = (file) => {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        const max = 128;
+        const scale = Math.min(1, max / Math.max(image.width, image.height));
+        const width = Math.max(1, Math.round(image.width * scale));
+        const height = Math.max(1, Math.round(image.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, width, height);
+        context.drawImage(image, 0, 0, width, height);
+        URL.revokeObjectURL(objectUrl);
+        resolve(canvas.toDataURL('image/jpeg', 0.8));
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Resim okunamadı.'));
+      };
+      image.src = objectUrl;
+    });
+  };
 
 const handleFileChange = async (e) => {
   const file = e.target.files[0];
@@ -100,82 +89,23 @@ const handleFileChange = async (e) => {
   setIsUploading(true);
   
   try {
-    // FormData kullanarak basit bir şekilde dosya yükleme
-    const formData = new FormData();
-    formData.append('profilePicture', file);
-    formData.append('username', currentUser);
+    // Resmi küçült, data URL'e çevir ve sunucuya gönder.
+    const dataUrl = await fileToAvatarDataUrl(file);
+    if (dataUrl.length > 60000) {
+      throw new Error('Seçilen resim çok büyük, daha küçük bir fotoğraf deneyin.');
+    }
 
-    console.log('Gönderilen dosya:', file.name, file.size, file.type);
-    console.log('Kullanıcı adı:', currentUser);
+    await setAvatar(dataUrl);
 
-    const response = await fetch('http://localhost/profileapi.php', {
-      method: 'POST',
-      body: formData,
+    toast({
+      title: "Başarılı",
+      description: "Profil fotoğrafınız güncellendi.",
+      status: "success",
+      duration: 3000,
+      isClosable: true,
     });
 
-    // Yanıt metnini al
-    const responseText = await response.text();
-    console.log('Sunucu yanıtı:', responseText);
-    
-    // JSON'a çevirmeye çalış
-    let data;
-    try {
-      data = JSON.parse(responseText);
-    } catch (err) {
-      throw new Error('Sunucu yanıtı geçersiz JSON formatında: ' + responseText);
-    }
-
-    if (data.success) {
-      toast({
-        title: "Başarılı",
-        description: "Profil fotoğrafınız güncellendi.",
-        status: "success",
-        duration: 3000,
-        isClosable: true,
-      });
-      
-      // Önbelleği yenilemek için timestamp ekle
-      const timestamp = new Date().getTime();
-      
-      // 1. Tüm kullanıcılara profil fotoğrafı değişikliğini bildir
-      // WebSocket veya diğer gerçek zamanlı iletişim kanalı kullanılabilir
-      // Örnek: socket.emit('profilePictureUpdated', { username: currentUser, timestamp });
-      
-      // 2. Geçici çözüm olarak, mevcut sayfadaki tüm avatar görüntülerini güncelle
-      const allAvatarElements = document.querySelectorAll(`img[src^="http://localhost/profile/"]`);
-      allAvatarElements.forEach(element => {
-        // Sadece bu kullanıcının avatarını güncelle
-        if (element.src.includes(`/${currentUser}.png`)) {
-          element.src = `http://localhost/profile/${currentUser}.png?t=${timestamp}`;
-        }
-      });
-      
-      // 3. Sunucuya profil fotoğrafının değiştiğini bildir (WebSocket üzerinden)
-      const profileUpdateMsg = {
-        type: 'profile_picture_update',
-        username: currentUser,
-        timestamp: timestamp
-      };
-      
-      // WebSocket üzerinden profile_picture_update mesajı gönder
-      try {
-        await window.chatAPI.sendMessage(JSON.stringify(profileUpdateMsg));
-        console.log('Profil fotoğrafı güncelleme bildirimi gönderildi');
-      } catch (err) {
-        console.error('Profil güncelleme bildirimi gönderilemedi:', err);
-      }
-      
-      // Ayrıca yerel bir event yayınla
-      const profileUpdatedEvent = new CustomEvent('profileUpdated', { 
-        detail: { username: currentUser, timestamp } 
-      });
-      window.dispatchEvent(profileUpdatedEvent);
-      
-      // Modalı kapat
-      onClose();
-    } else {
-      throw new Error(data.message || 'Bilinmeyen bir hata oluştu');
-    }
+    onClose();
   } catch (error) {
     console.error('Yükleme hatası:', error);
     toast({
@@ -189,48 +119,14 @@ const handleFileChange = async (e) => {
     setIsUploading(false);
   }
 };
-  // Dosyayı base64'e çeviren yardımcı fonksiyon
-  const convertFileToBase64 = (file) => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload = () => {
-        // Base64 verinin header kısmını kaldır (data:image/png;base64,)
-        const base64String = reader.result.split(',')[1];
-        resolve(base64String);
-      };
-      reader.onerror = (error) => {
-        reject(error);
-      };
-    });
-  };
-
   const handleLogout = async () => {
     try {
-      // Eğer context'te bir logout fonksiyonu varsa, önce onu çağır
-      if (typeof logout === 'function') {
-        await logout();
-      } else {
-        // Context'te logout fonksiyonu yoksa, doğrudan sunucuya istek gönder
-        const response = await fetch('http://localhost/logout.php', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ username: currentUser }),
-          credentials: 'include', // Çerezleri de gönder
-        });
+      // Bağlantıyı kapatır; isConnected false olunca uygulama giriş ekranını gösterir.
+      await logout();
 
-        if (!response.ok) {
-          throw new Error('Çıkış yapılırken bir hata oluştu');
-        }
-      }
-
-      // Çıkış başarılıysa, local storage veya session storage'daki verileri temizle
       localStorage.removeItem('chatToken');
       sessionStorage.removeItem('chatUser');
       
-      // Başarılı bildirim göster
       toast({
         title: "Çıkış Yapıldı",
         description: "Başarıyla çıkış yaptınız.",
@@ -238,9 +134,6 @@ const handleFileChange = async (e) => {
         duration: 3000,
         isClosable: true,
       });
-
-      // Kullanıcıyı giriş sayfasına yönlendir (Next.js için)
-      router.push('/login');
     } catch (error) {
       console.error('Çıkış hatası:', error);
       toast({
@@ -284,7 +177,7 @@ const handleFileChange = async (e) => {
                     size="sm" 
                     name={user} 
                     mr={2} 
-                    src={`http://localhost/profile/${user}.png${profileTimestamps[user] ? `?t=${profileTimestamps[user]}` : ''}`} 
+                    src={avatars[user]} 
                   />
                   <Box>
                     <Text fontWeight={user === currentUser ? 'bold' : 'normal'}>

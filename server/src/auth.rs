@@ -66,6 +66,11 @@ impl Accounts {
                      username      TEXT PRIMARY KEY,
                      password_hash TEXT NOT NULL,
                      created_at    INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS avatars (
+                     username   TEXT PRIMARY KEY,
+                     data       TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
                  );",
             )
         })?;
@@ -160,6 +165,44 @@ impl Accounts {
             .await
             .unwrap_or_else(|err| Err(AccountError::Storage(err.to_string())))
     }
+
+    /// Profil fotoğrafını `data:image/...;base64,...` biçiminde saklar.
+    /// Doğrulama (biçim + boyut) çağıran tarafta yapılır.
+    pub fn set_avatar_blocking(&self, username: &str, data: &str) -> Result<(), AccountError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO avatars (username, data, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(username) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                params![username, data, now_secs()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub async fn set_avatar(&self, username: &str, data: &str) -> Result<(), AccountError> {
+        let accounts = self.clone();
+        let username = username.to_owned();
+        let data = data.to_owned();
+        tokio::task::spawn_blocking(move || accounts.set_avatar_blocking(&username, &data))
+            .await
+            .unwrap_or_else(|err| Err(AccountError::Storage(err.to_string())))
+    }
+
+    /// Kayıtlı tüm avatarlar (kullanıcı adı, data URL). SUNUCU AÇILIŞINDA bir kez okunur.
+    pub fn avatars_blocking(&self) -> Vec<(String, String)> {
+        let result: Result<Vec<(String, String)>, AccountError> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT username, data FROM avatars")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        });
+        match result {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("[!] Avatarlar okunamadı: {err}");
+                Vec::new()
+            }
+        }
+    }
 }
 
 fn valid_username(username: &str) -> bool {
@@ -228,6 +271,25 @@ mod tests {
             accounts.create_blocking("ali", "baska123"),
             Err(AccountError::AlreadyExists)
         );
+    }
+
+    #[test]
+    fn avatar_kaydedilir_ve_okunur() {
+        let accounts = temp_accounts();
+        accounts.create_blocking("ali", "pw123456").unwrap();
+        accounts
+            .set_avatar_blocking("ali", "data:image/png;base64,AAAA")
+            .unwrap();
+        assert_eq!(
+            accounts.avatars_blocking(),
+            vec![("ali".to_string(), "data:image/png;base64,AAAA".to_string())]
+        );
+        // Aynı kullanıcı için ikinci yükleme üzerine yazar.
+        accounts
+            .set_avatar_blocking("ali", "data:image/jpeg;base64,BBBB")
+            .unwrap();
+        assert_eq!(accounts.avatars_blocking().len(), 1);
+        assert_eq!(accounts.avatars_blocking()[0].1, "data:image/jpeg;base64,BBBB");
     }
 
     #[test]
